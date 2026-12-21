@@ -643,15 +643,16 @@ local Players = game:GetService("Players")
                         BackgroundColor3 = theme.Border, BorderSizePixel = 0, ZIndex = 2,
                     }, sidebar)
                     make("TextLabel", {
-                        Position = UDim2.new(0, 14, 1, -46), Size = UDim2.new(1, -28, 0, 16), BackgroundTransparency = 1,
+                        Position = UDim2.new(0, 46, 1, -36), Size = UDim2.new(1, -52, 0, 16), BackgroundTransparency = 1,
                         Text = player.DisplayName, TextColor3 = theme.Text, Font = UI_MED, TextSize = 12,
                         TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 2,
                     }, sidebar)
-                    make("TextLabel", {
-                        Position = UDim2.new(0, 14, 1, -29), Size = UDim2.new(1, -28, 0, 14), BackgroundTransparency = 1,
-                        Text = config.Footer or "Client-side only", TextColor3 = theme.SubText, Font = UI_REG, TextSize = 11,
-                        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 2,
-                    }, sidebar)
+                    -- avatar headshot next to the name
+                    corner(make("ImageLabel", {
+                        Position = UDim2.new(0, 10, 1, -42), Size = UDim2.new(0, 30, 0, 30),
+                        BackgroundColor3 = theme.Raised, BorderSizePixel = 0, ZIndex = 2,
+                        Image = ("rbxthumb://type=AvatarHeadShot&id=%d&w=150&h=150"):format(player.UserId),
+                    }, sidebar), UDim.new(1, 0))
 
                     -- content ----------------------------------------------------------------------------------
                     local content = make("Frame", {
