@@ -1,0 +1,2402 @@
+local Players = game:GetService("Players")
+            local RS = game:GetService("ReplicatedStorage")
+            local RunService = game:GetService("RunService")
+            local player = Players.LocalPlayer
+            local LOG = getgenv().EmoteSwapperLog == true
+            local rawPrint = print
+            local function print(...)
+                if LOG then rawPrint(...) end
+            end
+            if getgenv().EvadeGrindUI then pcall(getgenv().EvadeGrindUI.destroy) end
+            local Library = (function()
+                local UserInputService = game:GetService("UserInputService")
+                local TweenService = game:GetService("TweenService")
+                local env = (getgenv and getgenv()) or _G
+
+                ------------------------------------------------------------------ design tokens
+                -- "Midnight ink" surfaces with ONE brass-champagne accent. One color, one meaning:
+                --   champagne = active / the primary action     graphite = off / neutral
+                --   ember     = destructive                     mint     = success
+                -- Contrast, computed from the hex values:
+                --   Text #ECEEF3 on Window #0E1117 16.3:1 | SubText #A3AABC on Surface #171B26 7.4:1
+                --   Accent #E0BE7E on Window 10.7:1 | dark text #17130A on Accent 10.4:1 | control outline #5F6A8C on Surface 3.2:1
+                local function RGB(r, g, b) return Color3.fromRGB(r, g, b) end
+                local DEFAULT_THEME = {
+                    Window = RGB(43, 21, 79),       -- #2B154F
+                    Header = RGB(58, 34, 94),       -- #3A225E
+                    Sidebar = RGB(31, 10, 67),      -- #1F0A43
+                    Surface = RGB(72, 46, 107),     -- #482E6B
+                    Raised = RGB(86, 59, 122),      -- #563B7A
+                    Border = RGB(105, 76, 140),     -- #694C8C
+                    Stroke = RGB(160, 125, 195),    -- #A07DC3
+                    Text = RGB(245, 236, 255),      -- #F5ECFF
+                    SubText = RGB(217, 198, 240),   -- #D9C6F0
+                    Selected = RGB(86, 59, 122),    -- #563B7A
+                    Field = RGB(58, 34, 94),        -- #3A225E
+                    Accent = RGB(216, 175, 251),    -- #D8AFFB
+                    AccentHi = RGB(235, 211, 255),  -- #EBD3FF
+                    Primary = RGB(216, 175, 251),
+                    Secondary = RGB(105, 76, 140),  -- #694C8C
+                    SwitchOff = RGB(43, 21, 79),
+                    Danger = RGB(255, 138, 122),
+                    Success = RGB(143, 227, 192),
+                    OnAccent = RGB(31, 10, 67),     -- #1F0A43
+                }
+                local LIGHT_TEXT = RGB(245, 236, 255)
+
+                -- one display face for the brand and page titles, one UI face for everything else
+                local DISPLAY = Enum.Font.GothamBold
+                pcall(function() DISPLAY = Enum.Font.GothamBlack end)
+                local UI_REG, UI_MED, UI_BOLD = Enum.Font.GothamMedium, Enum.Font.GothamBold, Enum.Font.GothamBold
+
+                local HEADER_H = 64
+                local SIDEBAR_W = 140
+
+                local Library = {}
+                Library.__index = Library
+                local Page = {}
+                Page.__index = Page
+                local List = {}
+                List.__index = List
+                local active = DEFAULT_THEME -- the theme of the newest window (used by MakeSwitch)
+
+                ------------------------------------------------------------------ helpers
+                local function make(class, props, parent)
+                    local inst = Instance.new(class)
+                    for k, v in pairs(props) do inst[k] = v end
+                    if parent then inst.Parent = parent end
+                    return inst
+                end
+
+                local function corner(inst, radius)
+                    return make("UICorner", { CornerRadius = radius }, inst)
+                end
+
+                local function stroke(inst, color, thickness, transparency)
+                    return make("UIStroke", {
+                        Color = color,
+                        Thickness = thickness or 1,
+                        Transparency = transparency or 0,
+                        ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+                    }, inst)
+                end
+
+                local function resolveColor(theme, c)
+                    if type(c) == "string" then return theme[c] or theme.Primary end
+                    return c or theme.Primary
+                end
+
+                -- Motion is brief, purposeful, and optional: getgenv().EmoteSwapperReduceMotion = true switches every animation off.
+                local function reduced() return env.EmoteSwapperReduceMotion == true end
+
+                local function tween(inst, duration, props, style, direction)
+                    if duration <= 0 or reduced() then
+                        for k, v in pairs(props) do pcall(function() inst[k] = v end) end
+                        return nil
+                    end
+                    local ok, t = pcall(function()
+                        return TweenService:Create(inst, TweenInfo.new(duration, style or Enum.EasingStyle.Quint,
+                            direction or Enum.EasingDirection.Out), props)
+                    end)
+                    if ok and t then
+                        t:Play()
+                        return t
+                    end
+                end
+
+                -- text color with the better contrast on a given background (dark ink or near-white)
+                local function lin(v) return v <= 0.03928 and v / 12.92 or ((v + 0.055) / 1.055) ^ 2.4 end
+                local function relLum(c) return 0.2126 * lin(c.R) + 0.7152 * lin(c.G) + 0.0722 * lin(c.B) end
+                local function onColor(bg)
+                    local l = relLum(bg)
+                    local cDark = (l + 0.05) / (relLum(DEFAULT_THEME.OnAccent) + 0.05)
+                    local cLight = (relLum(LIGHT_TEXT) + 0.05) / (l + 0.05)
+                    return cDark >= cLight and DEFAULT_THEME.OnAccent or LIGHT_TEXT
+                end
+
+                ------------------------------------------------------------------ components
+                local function makeButton(parent, text, color, size, position)
+                    local b = make("TextButton", {
+                        Size = size,
+                        Position = position or UDim2.new(),
+                        BackgroundColor3 = color,
+                        Text = text,
+                        TextColor3 = onColor(color),
+                        Font = UI_BOLD,
+                        TextSize = 13,
+                        BorderSizePixel = 0,
+                        AutoButtonColor = false,
+                        ClipsDescendants = true,
+                    }, parent)
+                    corner(b, UDim.new(0, 8))
+                    -- a constant soft gradient on every button: lighter at the top, clear at the bottom
+                    local gloss = make("Frame", {
+                        Size = UDim2.new(1, 0, 1, 0), BackgroundColor3 = Color3.new(1, 1, 1),
+                        BackgroundTransparency = 0.8, BorderSizePixel = 0, Active = false,
+                    }, b)
+                    corner(gloss, UDim.new(0, 8))
+                    make("UIGradient", {
+                        Rotation = 90,
+                        Transparency = NumberSequence.new({
+                            NumberSequenceKeypoint.new(0, 0),
+                            NumberSequenceKeypoint.new(1, 1),
+                        }),
+                    }, gloss)
+                    local sheen = make("Frame", {
+                        Size = UDim2.new(1, 0, 1, 0),
+                        BackgroundColor3 = Color3.new(1, 1, 1),
+                        BackgroundTransparency = 1,
+                        BorderSizePixel = 0,
+                        Active = false,
+                    }, b)
+                    corner(sheen, UDim.new(0, 8))
+                    local scale = make("UIScale", { Scale = 1 }, b)
+                    local hover, down = false, false
+                    local function paint()
+                        tween(sheen, 0.12, { BackgroundTransparency = down and 0.8 or (hover and 0.9 or 1) }, Enum.EasingStyle.Quad)
+                        tween(scale, 0.1, { Scale = down and 0.97 or 1 }, Enum.EasingStyle.Quad)
+                    end
+                    b.MouseEnter:Connect(function() hover = true paint() end)
+                    b.MouseLeave:Connect(function() hover, down = false, false paint() end)
+                    b.MouseButton1Down:Connect(function() down = true paint() end)
+                    b.MouseButton1Up:Connect(function() down = false paint() end)
+                    -- scripts recolor buttons (favorites, selected state): keep the text readable on the new color
+                    b:GetPropertyChangedSignal("BackgroundColor3"):Connect(function()
+                        b.TextColor3 = onColor(b.BackgroundColor3)
+                    end)
+                    return b
+                end
+
+                local function makeInput(theme, parent, placeholder, y)
+                    local box = make("TextBox", {
+                        Position = UDim2.new(0, 14, 0, y),
+                        Size = UDim2.new(1, -28, 0, 30),
+                        BackgroundColor3 = theme.Field,
+                        TextColor3 = theme.Text,
+                        PlaceholderText = placeholder,
+                        PlaceholderColor3 = theme.SubText,
+                        Text = "",
+                        ClearTextOnFocus = false,
+                        Font = UI_REG,
+                        TextSize = 13,
+                        TextXAlignment = Enum.TextXAlignment.Left,
+                        BorderSizePixel = 0,
+                    }, parent)
+                    corner(box, UDim.new(0, 8))
+                    make("UIPadding", { PaddingLeft = UDim.new(0, 10), PaddingRight = UDim.new(0, 10) }, box)
+                    local st = stroke(box, theme.Stroke, 1)
+                    box.Focused:Connect(function()
+                        st.Thickness = 1.5
+                        tween(st, 0.15, { Color = theme.Accent })
+                    end)
+                    box.FocusLost:Connect(function()
+                        st.Thickness = 1
+                        tween(st, 0.15, { Color = theme.Stroke })
+                    end)
+                    return box
+                end
+
+                -- on / off switch. Returns { Frame, Set(value, silent), Get() }
+                local function makeSwitch(parent, position, initial, callback)
+                    local theme = active
+                    local state = initial and true or false
+                    local OFF_KNOB = theme.Text
+                    local track = make("TextButton", {
+                        Size = UDim2.new(0, 46, 0, 26),
+                        Position = position,
+                        BackgroundColor3 = state and theme.AccentHi or theme.SwitchOff,
+                        Text = "",
+                        AutoButtonColor = false,
+                        BorderSizePixel = 0,
+                    }, parent)
+                    corner(track, UDim.new(1, 0))
+                    local trackGrad = make("UIGradient", {
+                        Rotation = 90,
+                        Color = ColorSequence.new(Color3.new(1, 1, 1), RGB(197, 158, 232)),
+                        Enabled = state,
+                    }, track)
+                    local st = stroke(track, state and theme.Accent or theme.Stroke, 1)
+                    local knob = make("Frame", {
+                        Size = UDim2.new(0, 20, 0, 20),
+                        Position = UDim2.new(0, state and 23 or 3, 0.5, -10),
+                        BackgroundColor3 = state and theme.OnAccent or OFF_KNOB,
+                        BorderSizePixel = 0,
+                    }, track)
+                    corner(knob, UDim.new(1, 0))
+                    local obj = { Frame = track }
+                    local function paint(animate)
+                        local d = animate and 0.2 or 0
+                        trackGrad.Enabled = state
+                        tween(track, d, { BackgroundColor3 = state and theme.AccentHi or theme.SwitchOff })
+                        tween(st, d, { Color = state and theme.Accent or theme.Stroke })
+                        tween(knob, d, {
+                            Position = UDim2.new(0, state and 23 or 3, 0.5, -10),
+                            BackgroundColor3 = state and theme.OnAccent or OFF_KNOB,
+                        }, Enum.EasingStyle.Back)
+                    end
+                    function obj.Set(value, silent)
+                        value = value and true or false
+                        if value == state then return end
+                        state = value
+                        paint(true)
+                        if not silent and callback then callback(state) end
+                    end
+                    function obj.Get() return state end
+                    track.MouseButton1Click:Connect(function() obj.Set(not state) end)
+                    return obj
+                end
+
+                local function newList(theme, parent, position, size)
+                    local frame = make("ScrollingFrame", {
+                        Position = position,
+                        Size = size,
+                        BackgroundColor3 = theme.Sidebar,
+                        BorderSizePixel = 0,
+                        ScrollBarThickness = 3,
+                        ScrollBarImageColor3 = theme.Stroke,
+                        CanvasSize = UDim2.new(0, 0, 0, 0),
+                        AutomaticCanvasSize = Enum.AutomaticSize.Y,
+                    }, parent)
+                    corner(frame, UDim.new(0, 10))
+                    stroke(frame, theme.Border, 1)
+                    make("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, frame)
+                    make("UIPadding", {
+                        PaddingTop = UDim.new(0, 6),
+                        PaddingLeft = UDim.new(0, 6),
+                        PaddingBottom = UDim.new(0, 6),
+                    }, frame)
+                    return setmetatable({ Frame = frame, Theme = theme, _n = 0 }, List)
+                end
+
+                function List:Clear()
+                    for _, c in ipairs(self.Frame:GetChildren()) do
+                        if c:IsA("Frame") then c:Destroy() end
+                    end
+                end
+
+                -- opts: Text, OnClick, OnRemove (X button), OnStar / Star, Order
+                function List:AddItem(opts)
+                    local theme = self.Theme
+                    self._n += 1
+
+                    local row = make("Frame", {
+                        Size = UDim2.new(1, -12, 0, 32),
+                        BackgroundColor3 = theme.Surface,
+                        BorderSizePixel = 0,
+                        LayoutOrder = opts.Order or self._n,
+                    }, self.Frame)
+                    corner(row, UDim.new(0, 8))
+
+                    local nameBtn = make("TextButton", {
+                        Size = UDim2.new(1, -34, 1, 0),
+                        BackgroundTransparency = 1,
+                        Text = opts.Text or "",
+                        TextColor3 = theme.Text,
+                        Font = UI_REG,
+                        TextSize = 13,
+                        TextXAlignment = Enum.TextXAlignment.Left,
+                        TextTruncate = Enum.TextTruncate.AtEnd,
+                        AutoButtonColor = false,
+                    }, row)
+                    make("UIPadding", { PaddingLeft = UDim.new(0, 10) }, nameBtn)
+                    nameBtn.MouseEnter:Connect(function() tween(row, 0.1, { BackgroundColor3 = theme.Raised }, Enum.EasingStyle.Quad) end)
+                    nameBtn.MouseLeave:Connect(function() tween(row, 0.14, { BackgroundColor3 = theme.Surface }, Enum.EasingStyle.Quad) end)
+                    if opts.OnClick then
+                        nameBtn.MouseButton1Click:Connect(opts.OnClick)
+                    end
+
+                    if opts.OnStar then
+                        local fav = opts.Star and true or false
+                        local GOLD = RGB(240, 170, 20)
+                        local starBtn = make("TextButton", {
+                            Size = UDim2.new(0, 28, 0, 24),
+                            Position = UDim2.new(1, -32, 0.5, -12),
+                            BackgroundTransparency = 1,
+                            Text = fav and "★" or "☆",
+                            TextColor3 = fav and GOLD or theme.SubText,
+                            Font = UI_BOLD,
+                            TextSize = 17,
+                            BorderSizePixel = 0,
+                            AutoButtonColor = false,
+                        }, row)
+                        starBtn.MouseButton1Click:Connect(function()
+                            fav = not fav
+                            starBtn.Text = fav and "★" or "☆"
+                            starBtn.TextColor3 = fav and GOLD or theme.SubText
+                            opts.OnStar(fav)
+                        end)
+                    end
+
+                    if opts.OnRemove then
+                        local xBtn = makeButton(row, "X", theme.Danger, UDim2.new(0, 24, 0, 20), UDim2.new(1, -30, 0.5, -10))
+                        xBtn.TextSize = 12
+                        xBtn.MouseButton1Click:Connect(function()
+                            local keep = opts.OnRemove(row)
+                            if keep ~= false and row.Parent then row:Destroy() end
+                        end)
+                    end
+                    return row
+                end
+
+                ------------------------------------------------------------------ window
+                function Library.new(config)
+                    config = config or {}
+
+                    local theme = {}
+                    for k, v in pairs(DEFAULT_THEME) do theme[k] = v end
+                    for k, v in pairs(config.Theme or {}) do theme[k] = v end
+                    active = theme
+
+                    local WIN_W, WIN_H = config.Width or 560, config.Height or 480
+                    local guiName = config.Name or "LocalCosmetics"
+                    local cleanupKey = "UILibCleanup_" .. guiName
+
+                    if env[cleanupKey] then
+                        pcall(env[cleanupKey])
+                        env[cleanupKey] = nil
+                    end
+                    local containers = { player:FindFirstChildOfClass("PlayerGui") }
+                    if gethui then
+                        local ok, h = pcall(gethui)
+                        if ok then table.insert(containers, h) end
+                    end
+                    for _, c in ipairs(containers) do
+                        local old = c and c:FindFirstChild(guiName)
+                        if old then old:Destroy() end
+                    end
+
+                    local self = setmetatable({
+                        Theme = theme,
+                        Pages = {},
+                        PageOrder = {},
+                        SearchEntries = {},
+                        ToggleKey = config.ToggleKey,
+                        OnClose = config.OnClose,
+                        Current = nil,
+                        Visible = true,
+                        _conns = {},
+                        _sideButtons = {},
+                        _destroyed = false,
+                        _cleanupKey = cleanupKey,
+                        _winW = WIN_W,
+                        _showToken = 0,
+                    }, Library)
+
+                    local parent = (gethui and gethui()) or player:WaitForChild("PlayerGui")
+                    local gui = make("ScreenGui", {
+                        Name = guiName, ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+                        IgnoreGuiInset = true, DisplayOrder = 50,
+                    }, parent)
+                    self.Gui = gui
+
+                    -- holder: moves with the window, carries the shadow, and is what scales on open / close
+                    local holder = make("Frame", {
+                        AnchorPoint = Vector2.new(0.5, 0.5),
+                        Position = UDim2.new(0.5, config.OffsetX or 0, 0.5, config.OffsetY or 0),
+                        Size = UDim2.new(0, WIN_W, 0, WIN_H),
+                        BackgroundTransparency = 1,
+                    }, gui)
+                    local scale = make("UIScale", { Scale = 1 }, holder)
+                    self.Frame, self._scale = holder, scale
+
+                    local shadowA = make("Frame", {
+                        Position = UDim2.new(0, -10, 0, -4), Size = UDim2.new(1, 20, 1, 24),
+                        BackgroundColor3 = RGB(14, 4, 32), BackgroundTransparency = 0.78, BorderSizePixel = 0,
+                    }, holder)
+                    corner(shadowA, UDim.new(0, 24))
+                    local shadowB = make("Frame", {
+                        Position = UDim2.new(0, -22, 0, -12), Size = UDim2.new(1, 44, 1, 52),
+                        BackgroundColor3 = RGB(14, 4, 32), BackgroundTransparency = 0.9, BorderSizePixel = 0,
+                    }, holder)
+                    corner(shadowB, UDim.new(0, 34))
+
+                    local window = make("CanvasGroup", {
+                        Size = UDim2.new(1, 0, 1, 0),
+                        BackgroundColor3 = theme.Window,
+                        BorderSizePixel = 0,
+                        Active = true,
+                        GroupTransparency = 0,
+                    }, holder)
+                    corner(window, UDim.new(0, 16))
+                    stroke(window, theme.Border, 1)
+                    self.Window = window
+
+                    -- soft vertical depth behind everything
+                    local depth = make("Frame", {
+                        Size = UDim2.new(1, 0, 1, 0), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0, ZIndex = 0,
+                    }, window)
+                    make("UIGradient", {
+                        Rotation = 90,
+                        Color = ColorSequence.new({
+                            ColorSequenceKeypoint.new(0, RGB(58, 34, 94)),     -- #3A225E
+                            ColorSequenceKeypoint.new(0.5, RGB(43, 21, 79)),   -- #2B154F
+                            ColorSequenceKeypoint.new(1, RGB(31, 10, 67)),     -- #1F0A43
+                        }),
+                    }, depth)
+
+                    -- minimized: a small seal in the corner where the window was
+                    local sealLetter = tostring(config.Seal or (config.Title or "S"):match("[Bb]y%s+(%a)") or (config.Title or "S"):sub(1, 1)):upper()
+                    local seal = make("TextButton", {
+                        Size = UDim2.new(0, 44, 0, 44),
+                        BackgroundColor3 = theme.Surface,
+                        AutoButtonColor = false,
+                        Text = sealLetter,
+                        TextColor3 = theme.Accent,
+                        Font = DISPLAY,
+                        TextSize = 24,
+                        BorderSizePixel = 0,
+                        Visible = false,
+                        ZIndex = 100,
+                    }, gui)
+                    corner(seal, UDim.new(1, 0))
+                    stroke(seal, theme.Accent, 1.5)
+                    local sealScale = make("UIScale", { Scale = 1 }, seal)
+                    seal.MouseEnter:Connect(function() tween(sealScale, 0.12, { Scale = 1.08 }, Enum.EasingStyle.Quad) end)
+                    seal.MouseLeave:Connect(function() tween(sealScale, 0.12, { Scale = 1 }, Enum.EasingStyle.Quad) end)
+                    seal.MouseButton1Click:Connect(function() self:SetVisible(true) end)
+                    self._seal, self._sealScale = seal, sealScale
+
+                    -- header -------------------------------------------------------------------------------
+                    local header = make("Frame", {
+                        Size = UDim2.new(1, 0, 0, HEADER_H),
+                        BackgroundColor3 = theme.Header,
+                        BackgroundTransparency = 0.25,
+                        BorderSizePixel = 0,
+                        Active = true,
+                        ZIndex = 3,
+                    }, window)
+                    make("Frame", {
+                        Position = UDim2.new(0, 0, 1, -1), Size = UDim2.new(1, 0, 0, 1),
+                        BackgroundColor3 = theme.Border, BorderSizePixel = 0, ZIndex = 4,
+                    }, header)
+
+                    -- the signature: a hairline of light along the top edge, drawn once when the window opens
+                    local lume = make("Frame", {
+                        Position = UDim2.new(0, 24, 0, 0), Size = UDim2.new(1, -48, 0, 1),
+                        BackgroundColor3 = theme.Accent, BorderSizePixel = 0, ZIndex = 6,
+                    }, header)
+                    make("UIGradient", {
+                        Color = ColorSequence.new({
+                            ColorSequenceKeypoint.new(0, RGB(141, 108, 177)),
+                            ColorSequenceKeypoint.new(0.5, RGB(235, 211, 255)),
+                            ColorSequenceKeypoint.new(1, RGB(141, 108, 177)),
+                        }),
+                        Transparency = NumberSequence.new({
+                            NumberSequenceKeypoint.new(0, 1),
+                            NumberSequenceKeypoint.new(0.22, 0.15),
+                            NumberSequenceKeypoint.new(0.78, 0.15),
+                            NumberSequenceKeypoint.new(1, 1),
+                        }),
+                    }, lume)
+                    self._lume = lume
+
+                    -- one slow sheen across the header on open
+                    local sheen = make("Frame", {
+                        Size = UDim2.new(1, 0, 1, 0), BackgroundColor3 = Color3.new(1, 1, 1), BorderSizePixel = 0,
+                        Active = false, ZIndex = 5,
+                    }, header)
+                    local sheenGrad = make("UIGradient", {
+                        Rotation = 20,
+                        Offset = Vector2.new(-1.2, 0),
+                        Transparency = NumberSequence.new({
+                            NumberSequenceKeypoint.new(0, 1),
+                            NumberSequenceKeypoint.new(0.42, 1),
+                            NumberSequenceKeypoint.new(0.5, 0.9),
+                            NumberSequenceKeypoint.new(0.58, 1),
+                            NumberSequenceKeypoint.new(1, 1),
+                        }),
+                    }, sheen)
+                    self._sheen = sheenGrad
+
+                    -- brand: a diamond seal with the maker's initial, then the product name
+                    local diamond = make("Frame", {
+                        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 28, 0.5, 0), Size = UDim2.new(0, 22, 0, 22),
+                        Rotation = 45, BackgroundColor3 = theme.Raised, BorderSizePixel = 0, ZIndex = 4,
+                    }, header)
+                    corner(diamond, UDim.new(0, 4))
+                    stroke(diamond, theme.Accent, 1.5)
+                    make("TextLabel", {
+                        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 28, 0.5, -1), Size = UDim2.new(0, 24, 0, 24),
+                        BackgroundTransparency = 1, Text = sealLetter, TextColor3 = theme.Accent, Font = DISPLAY, TextSize = 19, ZIndex = 5,
+                    }, header)
+                    local titleMain, titleSub = tostring(config.Title or "My Script"), ""
+                    do
+                        local a, b = titleMain:match("^(.-)%s+[Bb]y%s+(.+)$")
+                        if a then titleMain, titleSub = a, "by " .. b end
+                    end
+                    make("TextLabel", {
+                        Position = UDim2.new(0, 52, 0, 12), Size = UDim2.new(0, 126, 0, 22), BackgroundTransparency = 1,
+                        Text = titleMain, TextColor3 = theme.Text, Font = DISPLAY, TextSize = 15,
+                        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 4,
+                    }, header)
+                    make("TextLabel", {
+                        Position = UDim2.new(0, 52, 0, 35), Size = UDim2.new(0, 112, 0, 14), BackgroundTransparency = 1,
+                        Text = titleSub, TextColor3 = theme.SubText, Font = UI_REG, TextSize = 11,
+                        TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 4,
+                    }, header)
+
+                    -- search pill
+                    local search = make("Frame", {
+                        Position = UDim2.new(0, SIDEBAR_W + 40, 0, 16), Size = UDim2.new(1, -(SIDEBAR_W + 40) - 86, 0, 32),
+                        BackgroundColor3 = theme.Surface, BorderSizePixel = 0, ZIndex = 4,
+                    }, header)
+                    corner(search, UDim.new(1, 0))
+                    local searchStroke = stroke(search, theme.Stroke, 1)
+                    local icon = make("Frame", {
+                        Position = UDim2.new(0, 13, 0.5, -7), Size = UDim2.new(0, 11, 0, 11), BackgroundTransparency = 1, ZIndex = 5,
+                    }, search)
+                    corner(icon, UDim.new(1, 0))
+                    stroke(icon, theme.SubText, 1.5)
+                    make("Frame", {
+                        AnchorPoint = Vector2.new(0.5, 0.5), Position = UDim2.new(0, 26, 0.5, 6), Size = UDim2.new(0, 6, 0, 2),
+                        Rotation = 45, BackgroundColor3 = theme.SubText, BorderSizePixel = 0, ZIndex = 5,
+                    }, search)
+                    local searchBox = make("TextBox", {
+                        Position = UDim2.new(0, 38, 0, 0), Size = UDim2.new(1, -50, 1, 0), BackgroundTransparency = 1,
+                        Text = "", PlaceholderText = "Search functions", PlaceholderColor3 = theme.SubText, TextColor3 = theme.Text,
+                        ClearTextOnFocus = false, Font = UI_REG, TextSize = 13, TextXAlignment = Enum.TextXAlignment.Left, ZIndex = 5,
+                    }, search)
+                    searchBox.Focused:Connect(function()
+                        searchStroke.Thickness = 1.5
+                        tween(searchStroke, 0.15, { Color = theme.Accent })
+                    end)
+                    searchBox.FocusLost:Connect(function()
+                        searchStroke.Thickness = 1
+                        tween(searchStroke, 0.15, { Color = theme.Stroke })
+                    end)
+                    self.SearchBox = searchBox
+
+                    -- window controls
+                    local function control(x, glyph, hoverColor, hoverText)
+                        local b = make("TextButton", {
+                            Position = UDim2.new(1, x, 0, 17), Size = UDim2.new(0, 30, 0, 30), BackgroundColor3 = theme.Raised,
+                            BackgroundTransparency = 1, Text = glyph, TextColor3 = theme.SubText, Font = UI_MED, TextSize = 20,
+                            AutoButtonColor = false, BorderSizePixel = 0, ZIndex = 5,
+                        }, header)
+                        corner(b, UDim.new(0, 9))
+                        b.MouseEnter:Connect(function()
+                            tween(b, 0.12, { BackgroundTransparency = 0, BackgroundColor3 = hoverColor, TextColor3 = hoverText }, Enum.EasingStyle.Quad)
+                        end)
+                        b.MouseLeave:Connect(function()
+                            tween(b, 0.14, { BackgroundTransparency = 1, TextColor3 = theme.SubText }, Enum.EasingStyle.Quad)
+                        end)
+                        return b
+                    end
+                    local minBtn = control(-76, "–", theme.Raised, theme.Text)
+                    local closeBtn = control(-42, "×", theme.Danger, theme.OnAccent)
+                    closeBtn.MouseButton1Click:Connect(function() self:Destroy() end)
+                    minBtn.MouseButton1Click:Connect(function() self:SetVisible(false) end)
+
+                    -- drag by the header
+                    do
+                        local dragging, dragStart, startPos
+                        header.InputBegan:Connect(function(input)
+                            if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+                                dragging, dragStart, startPos = true, input.Position, holder.Position
+                                input.Changed:Connect(function()
+                                    if input.UserInputState == Enum.UserInputState.End then dragging = false end
+                                end)
+                            end
+                        end)
+                        table.insert(self._conns, UserInputService.InputChanged:Connect(function(input)
+                            if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
+                                or input.UserInputType == Enum.UserInputType.Touch) then
+                                local d = input.Position - dragStart
+                                holder.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X,
+                                    startPos.Y.Scale, startPos.Y.Offset + d.Y)
+                            end
+                        end))
+                    end
+
+                    -- sidebar --------------------------------------------------------------------------------
+                    local sidebar = make("Frame", {
+                        Position = UDim2.new(0, 0, 0, HEADER_H), Size = UDim2.new(0, SIDEBAR_W, 1, -HEADER_H),
+                        BackgroundColor3 = theme.Sidebar, BackgroundTransparency = 0.2, BorderSizePixel = 0, ZIndex = 1,
+                    }, window)
+                    make("Frame", {
+                        Position = UDim2.new(1, -1, 0, 0), Size = UDim2.new(0, 1, 1, 0),
+                        BackgroundColor3 = theme.Border, BorderSizePixel = 0, ZIndex = 2,
+                    }, sidebar)
+                    self.Sidebar = sidebar
+
+                    -- the active tab: a soft pill that glides, with a short brass bar on its left edge
+                    local pill = make("Frame", {
+                        Position = UDim2.new(0, 8, 0, 14), Size = UDim2.new(1, -17, 0, 32),
+                        BackgroundColor3 = theme.Selected, BorderSizePixel = 0, ZIndex = 1, Visible = false,
+                    }, sidebar)
+                    corner(pill, UDim.new(0, 9))
+                    make("UIGradient", {
+                        Transparency = NumberSequence.new({
+                            NumberSequenceKeypoint.new(0, 0),
+                            NumberSequenceKeypoint.new(1, 0.55),
+                        }),
+                    }, pill)
+                    local bar = make("Frame", {
+                        Position = UDim2.new(0, 14, 0, 22), Size = UDim2.new(0, 3, 0, 16),
+                        BackgroundColor3 = theme.Accent, BorderSizePixel = 0, ZIndex = 3, Visible = false,
+                    }, sidebar)
+                    corner(bar, UDim.new(1, 0))
+                    make("UIGradient", {
+                        Rotation = 90,
+                        Color = ColorSequence.new(RGB(235, 211, 255), RGB(178, 141, 213)),
+                    }, bar)
+                    self._pill, self._bar = pill, bar
+
+                    -- footer: who is running it
+                    make("Frame", {
+                        Position = UDim2.new(0, 14, 1, -54), Size = UDim2.new(1, -29, 0, 1),
+                        BackgroundColor3 = theme.Border, BorderSizePixel = 0, ZIndex = 2,
+                    }, sidebar)
+                    make("TextLabel", {
+                        Position = UDim2.new(0, 14, 1, -46), Size = UDim2.new(1, -28, 0, 16), BackgroundTransparency = 1,
+                        Text = player.DisplayName, TextColor3 = theme.Text, Font = UI_MED, TextSize = 12,
+                        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 2,
+                    }, sidebar)
+                    make("TextLabel", {
+                        Position = UDim2.new(0, 14, 1, -29), Size = UDim2.new(1, -28, 0, 14), BackgroundTransparency = 1,
+                        Text = config.Footer or "Client-side only", TextColor3 = theme.SubText, Font = UI_REG, TextSize = 11,
+                        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 2,
+                    }, sidebar)
+
+                    -- content ----------------------------------------------------------------------------------
+                    local content = make("Frame", {
+                        Position = UDim2.new(0, SIDEBAR_W + 1, 0, HEADER_H), Size = UDim2.new(1, -SIDEBAR_W - 1, 1, -HEADER_H),
+                        BackgroundTransparency = 1, ZIndex = 1,
+                    }, window)
+                    self.Content = content
+
+                    local resultsPage = make("CanvasGroup", {
+                        Name = "Search results", Size = UDim2.new(1, 0, 1, 0), BackgroundTransparency = 1, Visible = false,
+                    }, content)
+                    make("TextLabel", {
+                        Position = UDim2.new(0, 14, 0, 8), Size = UDim2.new(1, -28, 0, 26), BackgroundTransparency = 1,
+                        Text = "Search results", TextColor3 = theme.Text, Font = DISPLAY, TextSize = 20,
+                        TextXAlignment = Enum.TextXAlignment.Left,
+                    }, resultsPage)
+                    local resultsList = make("ScrollingFrame", {
+                        Position = UDim2.new(0, 14, 0, 44), Size = UDim2.new(1, -28, 1, -56), BackgroundTransparency = 1,
+                        BorderSizePixel = 0, ScrollBarThickness = 3, ScrollBarImageColor3 = theme.Stroke,
+                        CanvasSize = UDim2.new(0, 0, 0, 0), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+                    }, resultsPage)
+                    make("UIListLayout", { Padding = UDim.new(0, 6), SortOrder = Enum.SortOrder.LayoutOrder }, resultsList)
+                    self._resultsPage, self._resultsList = resultsPage, resultsList
+
+                    searchBox:GetPropertyChangedSignal("Text"):Connect(function() self:_refresh(true) end)
+
+                    if self.ToggleKey then
+                        table.insert(self._conns, UserInputService.InputBegan:Connect(function(input, processed)
+                            if processed or input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+                            if self.ToggleKey and input.KeyCode == self.ToggleKey then
+                                self:SetVisible(not self.Visible)
+                            end
+                        end))
+                    end
+
+                    env[cleanupKey] = function() self:Destroy(true) end
+                    if not reduced() then
+                        -- start invisible so there is no flash, play the opening once every page has been added, and make sure
+                        -- the window can never stay hidden if something goes wrong
+                        window.GroupTransparency = 1
+                        scale.Scale = 0.94
+                        task.defer(function()
+                            if not self._destroyed then self:_playOpen() end
+                        end)
+                        task.delay(3, function()
+                            if not self._destroyed and window.Parent and window.GroupTransparency > 0.99 and self.Visible then
+                                window.GroupTransparency = 0
+                                scale.Scale = 1
+                            end
+                        end)
+                    end
+                    return self
+                end
+
+                -- the one orchestrated moment: the window settles in, the top edge lights up, a sheen crosses the header,
+                -- and the tabs arrive one after another. About one second in total.
+                function Library:_playOpen()
+                    if reduced() then return end
+                    self.Window.GroupTransparency = 1
+                    self._scale.Scale = 0.94
+                    tween(self.Window, 0.4, { GroupTransparency = 0 })
+                    tween(self._scale, 0.6, { Scale = 1 })
+                    self._lume.Size = UDim2.new(0, 0, 0, 1)
+                    task.delay(0.15, function()
+                        if self._destroyed then return end
+                        tween(self._lume, 0.7, { Size = UDim2.new(1, -48, 0, 1) })
+                    end)
+                    task.delay(0.3, function()
+                        if self._destroyed then return end
+                        tween(self._sheen, 1.1, { Offset = Vector2.new(1.2, 0) }, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut)
+                    end)
+                    for i, name in ipairs(self.PageOrder) do
+                        local b = self._sideButtons[name]
+                        if b then
+                            b.TextTransparency = 1
+                            task.delay(0.2 + (i - 1) * 0.06, function()
+                                if not self._destroyed and b.Parent then tween(b, 0.3, { TextTransparency = 0 }) end
+                            end)
+                        end
+                    end
+                end
+
+                function Library:SetVisible(state)
+                    self.Visible = state
+                    if not self.Frame then return end
+                    self._showToken += 1
+                    local token = self._showToken
+                    if state then
+                        self._seal.Visible = false
+                        self.Frame.Visible = true
+                        self.Window.GroupTransparency = 1
+                        self._scale.Scale = 0.95
+                        tween(self.Window, 0.22, { GroupTransparency = 0 })
+                        tween(self._scale, 0.3, { Scale = 1 })
+                    else
+                        -- the seal goes where the window's top-left corner is
+                        local p = self.Frame.AbsolutePosition
+                        self._seal.Position = UDim2.new(0, p.X + 8, 0, p.Y + 8)
+                        tween(self.Window, 0.16, { GroupTransparency = 1 }, Enum.EasingStyle.Quad)
+                        tween(self._scale, 0.18, { Scale = 0.95 }, Enum.EasingStyle.Quad)
+                        local function finish()
+                            if self._destroyed or token ~= self._showToken then return end
+                            self.Frame.Visible = false
+                            self._sealScale.Scale = 0.6
+                            self._seal.Visible = true
+                            tween(self._sealScale, 0.28, { Scale = 1 }, Enum.EasingStyle.Back)
+                        end
+                        if reduced() then finish() else task.delay(0.17, finish) end
+                    end
+                end
+
+                function Library:Toggle()
+                    self:SetVisible(not self.Visible)
+                end
+
+                function Library:Destroy(silent)
+                    if self._destroyed then return end
+                    self._destroyed = true
+                    if not silent and self.OnClose then pcall(self.OnClose) end
+                    for _, c in ipairs(self._conns) do pcall(function() c:Disconnect() end) end
+                    table.clear(self._conns)
+                    if self.Gui then
+                        self.Gui:Destroy()
+                        self.Gui = nil
+                    end
+                    if env[self._cleanupKey] then env[self._cleanupKey] = nil end
+                end
+
+                -- a short message that slides up from the bottom of the content area
+                function Library:Notify(text, kind)
+                    if self._destroyed or not self.Window then return end
+                    local theme = self.Theme
+                    if self._toast then pcall(function() self._toast:Destroy() end) end
+                    local dotColor = kind == "warn" and RGB(240, 168, 72) or theme.Accent
+                    local cx = SIDEBAR_W + 1 + (self._winW - SIDEBAR_W - 1) / 2
+                    local toast = make("Frame", {
+                        AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0, cx, 1, 30), Size = UDim2.new(0, 320, 0, 38),
+                        BackgroundColor3 = theme.Raised, BorderSizePixel = 0, ZIndex = 20,
+                    }, self.Window)
+                    corner(toast, UDim.new(0, 12))
+                    stroke(toast, theme.Stroke, 1)
+                    local dot = make("Frame", {
+                        Position = UDim2.new(0, 14, 0.5, -3), Size = UDim2.new(0, 6, 0, 6), BackgroundColor3 = dotColor,
+                        BorderSizePixel = 0, ZIndex = 21,
+                    }, toast)
+                    corner(dot, UDim.new(1, 0))
+                    make("TextLabel", {
+                        Position = UDim2.new(0, 30, 0, 0), Size = UDim2.new(1, -42, 1, 0), BackgroundTransparency = 1,
+                        Text = text, TextColor3 = theme.Text, Font = UI_MED, TextSize = 12, TextXAlignment = Enum.TextXAlignment.Left,
+                        TextTruncate = Enum.TextTruncate.AtEnd, ZIndex = 21,
+                    }, toast)
+                    self._toast = toast
+                    tween(toast, 0.4, { Position = UDim2.new(0, cx, 1, -14) }, Enum.EasingStyle.Back)
+                    task.delay(3.6, function()
+                        if self._destroyed or self._toast ~= toast or not toast.Parent then return end
+                        tween(toast, 0.25, { Position = UDim2.new(0, cx, 1, 30) }, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+                        task.delay(0.3, function() pcall(function() toast:Destroy() end) end)
+                    end)
+                end
+
+                function Library:_updateChrome(animate)
+                    local b = self._sideButtons[self.Current]
+                    for name, btn in pairs(self._sideButtons) do
+                        btn.TextColor3 = (name == self.Current) and self.Theme.Text or self.Theme.SubText
+                    end
+                    if not b then return end
+                    local y = b.Position.Y.Offset
+                    self._pill.Visible, self._bar.Visible = true, true
+                    local d = animate and 0.28 or 0
+                    tween(self._pill, d, { Position = UDim2.new(0, 8, 0, y) }, Enum.EasingStyle.Quint)
+                    tween(self._bar, d, { Position = UDim2.new(0, 14, 0, y + 8) }, Enum.EasingStyle.Quint)
+                end
+
+                local function enterPage(page, animate)
+                    if page._tween then page._tween:Cancel() page._tween = nil end
+                    local f = page.Frame
+                    f.Visible = true
+                    if animate and not reduced() then
+                        f.GroupTransparency = 1
+                        f.Position = UDim2.new(0, 0, 0, 10)
+                        page._tween = tween(f, 0.26, { GroupTransparency = 0, Position = UDim2.new() })
+                    else
+                        f.GroupTransparency = 0
+                        f.Position = UDim2.new()
+                    end
+                end
+
+                function Library:_refresh(animate)
+                    local theme = self.Theme
+                    local query = self.SearchBox.Text:match("^%s*(.-)%s*$"):lower()
+
+                    if query == "" then
+                        self._resultsPage.Visible = false
+                        for name, p in pairs(self.Pages) do
+                            if name == self.Current then
+                                if not p.Frame.Visible then enterPage(p, animate) end
+                            else
+                                if p._tween then p._tween:Cancel() p._tween = nil end
+                                p.Frame.Visible = false
+                            end
+                        end
+                        return
+                    end
+
+                    for _, p in pairs(self.Pages) do p.Frame.Visible = false end
+                    self._resultsPage.Visible = true
+
+                    local list = self._resultsList
+                    for _, c in ipairs(list:GetChildren()) do
+                        if c:IsA("GuiObject") then c:Destroy() end
+                    end
+
+                    local count = 0
+                    for _, fn in ipairs(self.SearchEntries) do
+                        local hay = (fn.name .. " " .. fn.desc .. " " .. fn.keywords .. " " .. fn.category):lower()
+                        if hay:find(query, 1, true) then
+                            count += 1
+                            local btn = make("TextButton", {
+                                Size = UDim2.new(1, -6, 0, 44), BackgroundColor3 = theme.Surface, Text = "",
+                                AutoButtonColor = false, BorderSizePixel = 0, LayoutOrder = count,
+                            }, list)
+                            corner(btn, UDim.new(0, 10))
+                            stroke(btn, theme.Border, 1)
+                            make("TextLabel", {
+                                Position = UDim2.new(0, 14, 0, 6), Size = UDim2.new(1, -28, 0, 18), BackgroundTransparency = 1,
+                                Text = fn.name, TextColor3 = theme.Text, Font = UI_MED, TextSize = 13,
+                                TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+                            }, btn)
+                            make("TextLabel", {
+                                Position = UDim2.new(0, 14, 0, 24), Size = UDim2.new(1, -28, 0, 15), BackgroundTransparency = 1,
+                                Text = fn.desc .. "  ·  " .. fn.category, TextColor3 = theme.SubText, Font = UI_REG, TextSize = 11,
+                                TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+                            }, btn)
+                            btn.MouseEnter:Connect(function() tween(btn, 0.1, { BackgroundColor3 = theme.Raised }, Enum.EasingStyle.Quad) end)
+                            btn.MouseLeave:Connect(function() tween(btn, 0.14, { BackgroundColor3 = theme.Surface }, Enum.EasingStyle.Quad) end)
+                            btn.MouseButton1Click:Connect(function() self:SelectPage(fn.category) end)
+                        end
+                    end
+
+                    if count == 0 then
+                        make("TextLabel", {
+                            Size = UDim2.new(1, 0, 0, 30), BackgroundTransparency = 1,
+                            Text = "Nothing matches that", TextColor3 = theme.SubText, Font = UI_REG, TextSize = 12,
+                        }, list)
+                    end
+                end
+
+                function Library:SelectPage(name)
+                    if not self.Pages[name] then return end
+                    local first = self.Current == nil
+                    local changed = self.Current ~= name
+                    self.Current = name
+                    if self.SearchBox.Text ~= "" then self.SearchBox.Text = "" end
+                    self:_refresh(changed and not first)
+                    self:_updateChrome(changed and not first)
+                end
+
+                function Library:Register(category, name, desc, keywords)
+                    table.insert(self.SearchEntries, {
+                        name = name, desc = desc or "", category = category, keywords = keywords or "",
+                    })
+                end
+
+                function Library:AddPage(name)
+                    local theme = self.Theme
+                    local frame = make("CanvasGroup", {
+                        Name = name,
+                        Size = UDim2.new(1, 0, 1, 0),
+                        BackgroundTransparency = 1,
+                        Visible = false,
+                    }, self.Content)
+                    make("TextLabel", {
+                        Position = UDim2.new(0, 14, 0, 8),
+                        Size = UDim2.new(1, -28, 0, 26),
+                        BackgroundTransparency = 1,
+                        Text = name,
+                        TextColor3 = theme.Text,
+                        Font = DISPLAY,
+                        TextSize = 20,
+                        TextXAlignment = Enum.TextXAlignment.Left,
+                    }, frame)
+
+                    local page = setmetatable({ Name = name, Frame = frame, Lib = self, Theme = theme, Y = 44 }, Page)
+                    self.Pages[name] = page
+                    table.insert(self.PageOrder, name)
+
+                    local i = #self.PageOrder
+                    local b = make("TextButton", {
+                        Position = UDim2.new(0, 8, 0, 14 + (i - 1) * 38),
+                        Size = UDim2.new(1, -17, 0, 32),
+                        BackgroundTransparency = 1,
+                        AutoButtonColor = false,
+                        Text = name,
+                        TextColor3 = theme.SubText,
+                        Font = UI_MED,
+                        TextSize = 13,
+                        TextXAlignment = Enum.TextXAlignment.Left,
+                        BorderSizePixel = 0,
+                        ZIndex = 2,
+                    }, self.Sidebar)
+                    make("UIPadding", { PaddingLeft = UDim.new(0, 24) }, b)
+                    b.MouseEnter:Connect(function()
+                        if self.Current ~= name then tween(b, 0.12, { TextColor3 = theme.Text }, Enum.EasingStyle.Quad) end
+                    end)
+                    b.MouseLeave:Connect(function()
+                        if self.Current ~= name then tween(b, 0.14, { TextColor3 = theme.SubText }, Enum.EasingStyle.Quad) end
+                    end)
+                    b.MouseButton1Click:Connect(function() self:SelectPage(name) end)
+                    self._sideButtons[name] = b
+
+                    if i == 1 then self:SelectPage(name) end
+                    return page
+                end
+
+                function Page:_place(h, gap, y)
+                    y = y or self.Y
+                    self.Y = y + h + gap
+                    return y
+                end
+
+                -- Function row: returns row, descLabel, nameLabel
+                function Page:_row(name, desc, rightPad, y)
+                    local theme = self.Theme
+                    rightPad = rightPad or 92
+                    local row = make("Frame", {
+                        Position = UDim2.new(0, 14, 0, y),
+                        Size = UDim2.new(1, -28, 0, 48),
+                        BackgroundColor3 = Color3.new(1, 1, 1),
+                        BorderSizePixel = 0,
+                    }, self.Frame)
+                    corner(row, UDim.new(0, 12))
+                    stroke(row, theme.Border, 1)
+                    -- a faint gradient: the card is slightly lighter at the top, like a polished facet
+                    make("UIGradient", {
+                        Rotation = 90,
+                        Color = ColorSequence.new({
+                            ColorSequenceKeypoint.new(0, theme.Raised),
+                            ColorSequenceKeypoint.new(1, theme.Surface),
+                        }),
+                    }, row)
+                    local nameLabel = make("TextLabel", {
+                        Position = UDim2.new(0, 14, 0, 6),
+                        Size = UDim2.new(1, -rightPad, 0, 18),
+                        BackgroundTransparency = 1,
+                        Text = name,
+                        TextColor3 = theme.Text,
+                        Font = UI_MED,
+                        TextSize = 13,
+                        TextXAlignment = Enum.TextXAlignment.Left,
+                        TextTruncate = Enum.TextTruncate.AtEnd,
+                    }, row)
+                    local descLabel = make("TextLabel", {
+                        Position = UDim2.new(0, 14, 0, 25),
+                        Size = UDim2.new(1, -rightPad, 0, 16),
+                        BackgroundTransparency = 1,
+                        Text = desc or "",
+                        TextColor3 = theme.SubText,
+                        Font = UI_REG,
+                        TextSize = 11,
+                        TextXAlignment = Enum.TextXAlignment.Left,
+                        TextTruncate = Enum.TextTruncate.AtEnd,
+                    }, row)
+                    return row, descLabel, nameLabel
+                end
+
+                -- list = { { Text, Color, Callback, Desc, Keywords }, ... }
+                function Page:AddButtons(list, y)
+                    y = self:_place(30, 6, y)
+                    local rowFrame = make("Frame", {
+                        Position = UDim2.new(0, 14, 0, y),
+                        Size = UDim2.new(1, -28, 0, 30),
+                        BackgroundTransparency = 1,
+                    }, self.Frame)
+                    make("UIListLayout", {
+                        FillDirection = Enum.FillDirection.Horizontal,
+                        Padding = UDim.new(0, 8),
+                        SortOrder = Enum.SortOrder.LayoutOrder,
+                    }, rowFrame)
+
+                    local n = #list
+                    local buttons = {}
+                    for i, def in ipairs(list) do
+                        local b = makeButton(rowFrame, def.Text, resolveColor(self.Theme, def.Color),
+                            UDim2.new(1 / n, -(8 * (n - 1)) / n, 1, 0))
+                        b.LayoutOrder = i
+                        if def.Callback then b.MouseButton1Click:Connect(def.Callback) end
+                        self.Lib:Register(self.Name, def.Text, def.Desc or "", def.Keywords)
+                        buttons[i] = b
+                    end
+                    return buttons
+                end
+
+                function Page:AddStatus(y)
+                    y = self:_place(18, 4, y)
+                    local label = make("TextLabel", {
+                        Position = UDim2.new(0, 14, 0, y),
+                        Size = UDim2.new(1, -28, 0, 18),
+                        BackgroundTransparency = 1,
+                        Text = "",
+                        TextColor3 = self.Theme.SubText,
+                        Font = UI_REG,
+                        TextSize = 12,
+                        TextXAlignment = Enum.TextXAlignment.Left,
+                        TextTruncate = Enum.TextTruncate.AtEnd,
+                    }, self.Frame)
+                    return {
+                        Set = function(text)
+                            if label.Text == text then return end
+                            label.Text = text
+                            if not reduced() then
+                                label.TextTransparency = 0.7
+                                tween(label, 0.3, { TextTransparency = 0 })
+                            end
+                        end,
+                        Label = label,
+                    }
+                end
+
+                Library.Make = make
+                Library.MakeButton = makeButton
+                Library.MakeInput = makeInput
+                Library.MakeSwitch = makeSwitch
+                Library.NewList = newList
+                Library.Tween = tween
+                return Library
+            end)()
+
+            local UX = {}
+            local function shutdown()
+                if UX.grindStop then pcall(UX.grindStop) end
+                getgenv().EvadeGrindUI = nil
+            end
+            local MINIMIZE_KEY_FILE = "EvadeNeeds_Grind_MinimizeKey.txt"
+            local DEFAULT_KEY = Enum.KeyCode.G
+            local minimizeKey = DEFAULT_KEY
+            pcall(function()
+                if isfile and isfile(MINIMIZE_KEY_FILE) then
+                    local saved = readfile(MINIMIZE_KEY_FILE)
+                    local key = Enum.KeyCode[saved]
+                    if key then minimizeKey = key end
+                end
+            end)
+            local UI = Library.new({
+                Title = "EVADE NEEDS by Santana",
+                Name = "EvadeNeedsGrindUI",
+                Width = 560,
+                Height = 520,
+                OffsetX = 36,
+                OffsetY = 36,
+                ToggleKey = minimizeKey,
+                OnClose = shutdown,
+            })
+            local theme = UI.Theme
+            local WARN = Color3.fromRGB(255, 196, 107)
+
+            function UX.buildGrind()
+
+                local G = {
+                    autoGrind = false, autoTimer = false, autoSpecialRound = false, autoShortRound = false, autoCollect = false,
+                    sawInter = false, roundTimerSent = false, lastInterSecs = nil,
+                    roundActive = nil,
+                    timerSent = false, specialSent = false,
+                    signal = nil, sigConn = nil, charConn = nil, cands = {}, signalTried = false,
+                    spot = nil, home = nil, platform = nil, collecting = false, loops = {},
+                    mapRef = nil, cmdRemote = nil, lastErr = nil, dead = false, sig = {}, itemPrompt = {},
+                }
+                local gpage = UI:AddPage("Grind")
+                local gstatus
+                  local function setStatus(text, warn)
+                    if G.dead or not gstatus then return end
+                    gstatus.Set(text)
+                    gstatus.Label.TextColor3 = warn and WARN or theme.SubText
+                end
+                local refreshRun = function() end  
+                local TIMER_COMMAND = type(getgenv().GrindTimerCommand) == "string" and getgenv().GrindTimerCommand or "!timer 1"
+                local ROUND_TIMER_COMMAND = type(getgenv().GrindRoundTimerCommand) == "string" and getgenv().GrindRoundTimerCommand or "!timer 121"
+                -- how long after the intermission ends the round is treated as started (the map still loads for a few seconds)
+                local ROUND_START_TICKS = math.ceil((tonumber(getgenv().GrindRoundTimerDelay) or 6) / 0.5)
+                -- the round only counts as started when the intermission countdown actually RAN OUT (last seen <= this many seconds).
+                -- If the intermission text vanishes with more time left (a map was just chosen, voting ended) it is still intermission.
+                local COUNTDOWN_END = tonumber(getgenv().GrindCountdownEnd) or 6
+                -- countdown never readable: wait much longer before assuming the round started
+                local UNKNOWN_TICKS = math.ceil((tonumber(getgenv().GrindRoundTimerUnknownDelay) or 25) / 0.5)
+                -- last resort: this long without any intermission text at all
+                local FALLBACK_TICKS = math.ceil((tonumber(getgenv().GrindRoundTimerFallback) or 40) / 0.5)
+
+                -- saved settings (just the special round type). Missing / damaged file = defaults, never an error.
+                local SETTINGS_FILE = "EvadeNeeds_Grind_Settings.json"
+                local settings = { specialRound = "Plushie Hell" }
+                pcall(function()
+                    if isfile and readfile and isfile(SETTINGS_FILE) then
+                        local data = game:GetService("HttpService"):JSONDecode(readfile(SETTINGS_FILE))
+                        if type(data) == "table" and type(data.specialRound) == "string" then
+                            settings.specialRound = data.specialRound
+                            if data.collectMethod == "Pathfinding" then settings.collectMethod = "Pathfinding" end
+                        end
+                    end
+                end)
+                local function saveSettings()
+                    pcall(function()
+                        if writefile then
+                            writefile(SETTINGS_FILE, game:GetService("HttpService"):JSONEncode(settings))
+                        end
+                    end)
+                end
+                -- the box takes only the type of round, "!specialround" is added for you (and removed if you type it anyway)
+                local function cleanType(text)
+                    text = tostring(text or ""):gsub("[%c]", " "):gsub("^%s+", ""):gsub("%s+$", "")
+                    text = text:gsub("^![Ss][Pp][Ee][Cc][Ii][Aa][Ll][Rr][Oo][Uu][Nn][Dd]%s*", "")
+                    if #text > 40 then text = text:sub(1, 40) end
+                    return text
+                end
+                local specialBox
+                local function specialCommand()
+                    local t = cleanType(specialBox and specialBox.Text or settings.specialRound)
+                    if t == "" then t = "Plushie Hell" end
+                    return "!specialround " .. t
+                end
+                local function toggleRow(title, desc, keywords, key)
+                    local y = gpage:_place(48, 8)
+                    local row = gpage:_row(title, desc, 84, y)
+                    local sw = Library.MakeSwitch(row, UDim2.new(1, -60, 0.5, -13), false, function(on)
+                        G[key] = on
+                        refreshRun()
+                    end)
+                    UI:Register("Grind", title, desc, keywords)
+                    return sw
+                end
+                toggleRow("Auto grind", "Wait on a platform at the lowest spot under the map",
+                    "grind survive platform low afk farm", "autoGrind")
+                toggleRow("Auto change timer", "Types " .. TIMER_COMMAND .. " at 25 s of intermission or map voting",
+                    "grind timer chat command", "autoTimer")
+                -- Auto special round: the second line of the row is the type of round you want
+                do
+                    local title = "Auto special round"
+                    local y = gpage:_place(48, 8)
+                    local row, descLabel = gpage:_row(title, "", 84, y)
+                    descLabel.Visible = false
+                    Library.Make("TextLabel", {
+                        Position = UDim2.new(0, 14, 0, 25), Size = UDim2.new(0, 96, 0, 18), BackgroundTransparency = 1,
+                        Text = "!specialround", TextColor3 = theme.Accent, Font = Enum.Font.GothamBold, TextSize = 12,
+                        TextXAlignment = Enum.TextXAlignment.Left,
+                    }, row)
+                    specialBox = Library.MakeInput(theme, row, "type of round", 0)
+                    specialBox.Position = UDim2.new(0, 112, 0, 24)
+                    specialBox.Size = UDim2.new(1, -112 - 80, 0, 20)
+                    specialBox.TextSize = 12
+                    specialBox.Text = cleanType(settings.specialRound)
+                    specialBox.FocusLost:Connect(function()
+                        local t = cleanType(specialBox.Text)
+                        if t == "" then t = "Plushie Hell" end
+                        specialBox.Text = t
+                        settings.specialRound = t
+                        saveSettings()
+                        setStatus("Special round set to: " .. t)
+                    end)
+                    Library.MakeSwitch(row, UDim2.new(1, -60, 0.5, -13), false, function(on)
+                        G.autoSpecialRound = on
+                        refreshRun()
+                    end)
+                    UI:Register("Grind", title, "Runs !specialround <type> at 25 s of intermission", "special round plushie hell command type")
+                end
+                toggleRow("2 min round", "Types " .. ROUND_TIMER_COMMAND .. " a few seconds after every round starts",
+                    "grind round timer 2 min two minute short 121", "autoShortRound")
+                local collectSwitch = toggleRow("Auto collect", "Collects every pick-up it can find: item folders, map items, GlorpCat",
+                    "grind collect wisp glorp glorpcat items ticket event pickup", "autoCollect")
+                UX.toggleCollect = function()
+                    collectSwitch.Set(not collectSwitch.Get())
+                    UI:Notify("Auto collect " .. (collectSwitch.Get() and "ON" or "OFF"))
+                end
+                -- dropdown metode collect
+                do
+                    local title = "Metode collect"
+                    local y = gpage:_place(48, 8)
+                    local row = gpage:_row(title, "Teleport cepat, Pathfinding jalan kaki", 160, y)
+                    local pick = Library.MakeButton(row, "", theme.Secondary, UDim2.new(0, 124, 0, 28), UDim2.new(1, -138, 0.5, -14))
+                    local menu = Library.Make("Frame", {
+                        Position = UDim2.new(1, -152, 0, y + 42), Size = UDim2.new(0, 124, 0, 60),
+                        BackgroundColor3 = theme.Field, BorderSizePixel = 0, Visible = false, ZIndex = 10,
+                    }, gpage.Frame)
+                    local function show()
+                        pick.Text = (settings.collectMethod or "Teleport") .. "  ▼"
+                    end
+                    for i, name in ipairs({ "Teleport", "Pathfinding" }) do
+                        local opt = Library.MakeButton(menu, name, theme.Raised, UDim2.new(1, -8, 0, 24), UDim2.new(0, 4, 0, 4 + (i - 1) * 28))
+                        opt.MouseButton1Click:Connect(function()
+                            settings.collectMethod = name
+                            saveSettings()
+                            menu.Visible = false
+                            show()
+                            setStatus("Metode collect: " .. name)
+                        end)
+                    end
+                    pick.MouseButton1Click:Connect(function() menu.Visible = not menu.Visible end)
+                    show()
+                    UI:Register("Grind", title, "Teleport atau Pathfinding", "collect method dropdown pathfinding walk legit teleport")
+                end
+                gstatus = gpage:AddStatus()
+                setStatus("Everything is off. Turn a function on.")
+                local function findCommandRemote()
+                    if G.cmdRemote and G.cmdRemote.Parent then return G.cmdRemote end
+                    local ov = getgenv().GrindCommandRemote
+                    if type(ov) == "string" then
+                        local inst = game
+                        for part in ov:gmatch("[^%.]+") do
+                            local nxt = inst and inst:FindFirstChild(part)
+                            if not nxt and inst == game then pcall(function() nxt = game:GetService(part) end) end
+                            inst = nxt
+                        end
+                        if inst and inst ~= game then G.cmdRemote = inst return inst end
+                    end
+                    local skip = { Items = true, Assets = true, NPCs = true, Tools = true }
+                    local function walk(o, depth)
+                        for _, c in ipairs(o:GetChildren()) do
+                            if c:IsA("RemoteEvent") or c:IsA("RemoteFunction") or c:IsA("UnreliableRemoteEvent") then
+                                local ln = c.Name:lower()
+                                if ln:find("command", 1, true) or ln:find("cmd", 1, true) then return c end
+                            elseif depth < 4 and not skip[c.Name] then
+                                local r = walk(c, depth + 1)
+                                if r then return r end
+                            end
+                        end
+                    end
+                    local r = walk(RS, 0)
+                    G.cmdRemote = r
+                    return r
+                end
+                local function say(msg)
+                    local ok, err = pcall(function()
+                        local r = findCommandRemote()
+                        assert(r, "no command remote found")
+                        if r:IsA("RemoteFunction") then r:InvokeServer(msg) else r:FireServer(msg) end
+                    end)
+                    if not ok then
+                        setStatus("Could not send the command: " .. tostring(err)
+                            .. " (set getgenv().GrindCommandRemote = \"Path.To.Remote\" before running the script)", true)
+                    end
+                    return ok
+                end
+                local SKIP = { Items = true, Assets = true, NPCs = true, Tools = true, Services = true, Map = true,
+                    Terrain = true, Camera = true, Rigs = true }
+                local function kindOf(ln, v)
+                    local t = type(v)
+                    if t == "boolean" then
+                        if ln:find("round", 1, true) then return "bool", 3 end
+                        if ln:find("started", 1, true) or ln:find("ingame", 1, true) or ln:find("inmatch", 1, true)
+                            or ln:find("active", 1, true) then return "bool", 2 end
+                    elseif t == "string" then
+                        if ln:find("gamestate", 1, true) or ln:find("roundstate", 1, true) then return "state", 3 end
+                        if ln:find("state", 1, true) or ln:find("status", 1, true) or ln:find("phase", 1, true) then return "state", 2 end
+                    elseif t == "number" then
+                        if ln == "round" or ln:find("roundnumber", 1, true) or ln:find("roundcount", 1, true) or ln == "rounds" then
+                            return "counter", 2
+                        end
+                    end
+                end
+                local function discover()
+                    local found, n = {}, 0
+                    local function consider(inst, attr, value)
+                        local ln = (attr or inst.Name):lower()
+                        local kind, score = kindOf(ln, value)
+                        if kind then found[#found + 1] = { inst = inst, attr = attr, kind = kind, score = score } end
+                    end
+                    local function visit(inst, depth)
+                        n += 1
+                        if n % 400 == 0 then task.wait() end
+                        for k, v in pairs(inst:GetAttributes()) do consider(inst, k, v) end
+                        if inst:IsA("ValueBase") then consider(inst, nil, inst.Value) end
+                        if depth >= 3 then return end
+                        for _, c in ipairs(inst:GetChildren()) do
+                            if not SKIP[c.Name] and c.Name ~= player.Name and not c:IsA("Terrain") then visit(c, depth + 1) end
+                        end
+                    end
+                    visit(workspace, 0)
+                    visit(RS, 0)
+                    visit(player, 1)
+                    local kindRank = { bool = 3, state = 2, counter = 1 }
+                    table.sort(found, function(a, b)
+                        if a.score ~= b.score then return a.score > b.score end
+                        return kindRank[a.kind] > kindRank[b.kind]
+                    end)
+                    G.cands = found
+                    return found
+                end
+                local function readSig(c)
+                    if c.attr then return c.inst:GetAttribute(c.attr) end
+                    return c.inst.Value
+                end
+                local function sigName(c)
+                    return c.inst:GetFullName() .. (c.attr and ("  [attribute " .. c.attr .. "]") or "") .. "  (" .. c.kind .. ")"
+                end
+                local function stateActive(v)
+                    local s = tostring(v):lower()
+                    local bad = s:find("inter", 1, true) or s:find("lobby", 1, true) or s:find("wait", 1, true)
+                        or s:find("vot", 1, true) or s:find("end", 1, true) or s:find("over", 1, true)
+                        or s:find("finish", 1, true) or s:find("load", 1, true) or s:find("idle", 1, true)
+                    local good = s:find("round", 1, true) or s:find("play", 1, true) or s:find("game", 1, true)
+                        or s:find("surviv", 1, true) or s:find("active", 1, true) or s:find("running", 1, true)
+                        or s:find("start", 1, true)
+                    return (good and not bad) and true or false
+                end
+                local TIMER_SEND_AT = 25
+                local function setPhase(on)
+                    if on == G.roundActive then return end
+                    G.roundActive = on
+                end
+                local function evalSignal(c, v)
+                    if c.kind == "bool" then return v == true end
+                    if c.kind == "state" then return stateActive(v) end
+                    return nil
+                end
+                local function hook(c)
+                    if G.sigConn then G.sigConn:Disconnect() G.sigConn = nil end
+                    G.signal = c
+                    G.roundActive = nil
+                    local first = evalSignal(c, readSig(c))
+                    if first ~= nil then setPhase(first) end
+                    local sig = c.attr and c.inst:GetAttributeChangedSignal(c.attr) or c.inst.Changed
+                    G.sigConn = sig:Connect(function()
+                        local on = evalSignal(c, readSig(c))
+                        if on ~= nil then setPhase(on) end
+                    end)
+                end
+                local INTER_WORDS = { "intermission", "next round", "round starts", "round starting", "starting in", "get ready", "voting", "map selection", "select a map", "choose a map", "map vote", "vote map", "map voting", "vote for map", "vote for a map" }
+                local function hasInterWords(text)
+                    local t = tostring(text):lower()
+                    for _, w in ipairs(INTER_WORDS) do
+                        if t:find(w, 1, true) then return true end
+                    end
+                    local hasMap = t:find("map", 1, true) ~= nil
+                    local hasVoteOrPick = t:find("vot", 1, true) or t:find("select", 1, true)
+                        or t:find("choose", 1, true) or t:find("pick", 1, true)
+                    return hasMap and hasVoteOrPick or false
+                end
+                local function labelVisible(d, pg)
+                    if not (d:IsA("GuiObject") and d.Visible) then return false end
+                    local a = d.Parent
+                    while a and a ~= pg do
+                        if (a:IsA("GuiObject") and not a.Visible) or (a:IsA("ScreenGui") and not a.Enabled) then return false end
+                        a = a.Parent
+                    end
+                    return a == pg
+                end
+                local function parseSeconds(text)
+                    text = tostring(text):gsub("<[^>]->", "")
+                    local m, sec = text:match("(%d+):(%d%d)")
+                    if m then return tonumber(m) * 60 + tonumber(sec) end
+                    local n = text:match("^%s*(%d+)%s*$") or text:match("(%d+)%s*[sS]?%s*$") or text:match("[iI][nN]%s+(%d+)")
+                    return n and tonumber(n) or nil
+                end
+                local function timerLike(text)
+                    text = tostring(text):gsub("<[^>]->", "")
+                    return text:match("^%s*%d+:%d%d%s*$") ~= nil or text:match("^%s*%d+%s*$") ~= nil
+                end
+                local function nearestTimeLabel(label, pg)
+                    local node = label.Parent
+                    for _ = 1, 3 do
+                        if not node or node == pg then break end
+                        local best, bestDist
+                        for _, d in ipairs(node:GetDescendants()) do
+                            if d ~= label and d:IsA("TextLabel") and timerLike(d.Text) and labelVisible(d, pg) then
+                                local dist = (d.AbsolutePosition - label.AbsolutePosition).Magnitude
+                                if not bestDist or dist < bestDist then best, bestDist = d, dist end
+                            end
+                        end
+                        if best then return best end
+                        node = node.Parent
+                    end
+                end
+                local function readIntermission()
+                    local pg = player:FindFirstChild("PlayerGui")
+                    if not pg then return false end
+                    local lab = G.interLabel
+                    if not (lab and lab.Parent and lab:IsDescendantOf(pg) and labelVisible(lab, pg) and hasInterWords(lab.Text)) then
+                        lab = nil
+                        if os.clock() - (G.lastScan or -math.huge) >= 3 then
+                            G.lastScan = os.clock()
+                            local n = 0
+                            for _, d in ipairs(pg:GetDescendants()) do
+                                n += 1
+                                if n % 2500 == 0 then task.wait() end
+                                if (d:IsA("TextLabel") or d:IsA("TextButton")) and d.Text ~= "" and hasInterWords(d.Text) and labelVisible(d, pg) then
+                                    lab = d
+                                    break
+                                end
+                            end
+                        end
+                        G.interLabel = lab
+                    end
+                    if not lab then return false end
+                    G.guiSeen = true
+                    local secs = parseSeconds(lab.Text)
+                    if not secs then
+                        local tl = G.timerLabel
+                        if not (tl and tl.Parent and tl:IsDescendantOf(pg) and labelVisible(tl, pg) and timerLike(tl.Text)) then
+                            tl = nearestTimeLabel(lab, pg)
+                            G.timerLabel = tl
+                        end
+                        if tl then secs = parseSeconds(tl.Text) end
+                    end
+                    return true, secs
+                end
+                local function isMapVoteLabel(label)
+                    if not label then return false end
+                    local t = tostring(label.Text):lower()
+                    return t:find("map", 1, true) ~= nil
+                        and (t:find("vot", 1, true) ~= nil or t:find("select", 1, true) ~= nil
+                            or t:find("choose", 1, true) ~= nil or t:find("pick", 1, true) ~= nil)
+                end
+                local function pickAnyMapOption(pg, label)
+                    if not (pg and label and label.Parent) then return false end
+                    local node = label.Parent
+                    for _ = 1, 5 do
+                        if not node or node == pg then break end
+                        local choices = {}
+                        for _, d in ipairs(node:GetDescendants()) do
+                            if d:IsA("GuiButton") and d.Visible and labelVisible(d, pg) then
+                                local key = (d.Name .. " " .. (d:IsA("TextButton") and d.Text or "")):lower()
+                                if not (key:find("close", 1, true) or key:find("cancel", 1, true)
+                                    or key:find("back", 1, true) or key:find("exit", 1, true)) then
+                                    choices[#choices + 1] = d
+                                end
+                            end
+                        end
+                        if #choices >= 2 then
+                            local ok = pcall(function() choices[1]:Activate() end)
+                            if not ok and firesignal then ok = pcall(firesignal, choices[1].Activated) end
+                            return ok
+                        end
+                        node = node.Parent
+                    end
+                    return false
+                end
+                local function timerTick()
+                    if not (G.autoTimer or G.autoSpecialRound or G.autoShortRound) then return end
+                    local inter, secs = readIntermission()
+                    local phase
+                    if G.guiSeen then phase = inter
+                    elseif G.roundActive ~= nil then phase = G.roundActive == false
+                    else phase = false end
+                    local msg
+                    if phase then
+                        G.interGone = 0
+                        G.sawInter, G.roundTimerSent = true, false
+                        if secs then
+                            if G.lastSecs and secs > G.lastSecs + 5 then G.timerSent, G.specialSent = false, false end
+                            G.lastSecs = secs
+                            G.lastInterSecs = secs
+                            if secs <= TIMER_SEND_AT and secs >= 1 then
+                                local doSpecial = G.autoSpecialRound and not G.specialSent
+                                local doTimer = G.autoTimer and not G.timerSent
+                                if doSpecial or doTimer then
+                                    if doSpecial then G.specialSent = true end
+                                    if doTimer then G.timerSent = true end
+                                    if isMapVoteLabel(G.interLabel) then pickAnyMapOption(player:FindFirstChild("PlayerGui"), G.interLabel) end
+                                    local commands = {}
+                                    if doSpecial then table.insert(commands, specialCommand()) end
+                                    if doTimer then table.insert(commands, TIMER_COMMAND) end
+                                    msg = "Phase timer reached threshold; sending " .. table.concat(commands, " then ")
+                                    task.spawn(function() for _, command in ipairs(commands) do say(command) end end)
+                                else
+                                    msg = "Phase commands already sent"
+                                end
+                            else
+                                msg = "Intermission/map voting detected; waiting for the 25 s threshold"
+                            end
+                        else
+                            G.interTicks = (G.interTicks or 0) + 1
+                            if G.interTicks >= 6 then
+                                local doSpecial = G.autoSpecialRound and not G.specialSent
+                                local doTimer = G.autoTimer and not G.timerSent
+                                if doSpecial or doTimer then
+                                    if doSpecial then G.specialSent = true end
+                                    if doTimer then G.timerSent = true end
+                                    if isMapVoteLabel(G.interLabel) then pickAnyMapOption(player:FindFirstChild("PlayerGui"), G.interLabel) end
+                                    local commands = {}
+                                    if doSpecial then table.insert(commands, specialCommand()) end
+                                    if doTimer then table.insert(commands, TIMER_COMMAND) end
+                                    msg = "Phase detected without countdown, sending " .. table.concat(commands, " then ")
+                                    task.spawn(function() for _, command in ipairs(commands) do say(command) end end)
+                                end
+                            end
+                        end
+                    else
+                        G.interGone = (G.interGone or 0) + 1
+                        if G.interGone >= 4 then
+                            G.timerSent, G.specialSent, G.lastSecs, G.interTicks = false, false, nil, 0
+                            msg = "Round in progress, waiting for the next intermission"
+                        end
+                        -- 2 min round: once the intermission has been gone for a few seconds, the round has really started
+                        if G.autoShortRound and G.sawInter and not G.roundTimerSent then
+                            local gone = G.interGone
+                            local ranOut = G.lastInterSecs ~= nil and G.lastInterSecs <= COUNTDOWN_END and gone >= ROUND_START_TICKS
+                            local unknown = G.lastInterSecs == nil and gone >= UNKNOWN_TICKS
+                            if ranOut or unknown or gone >= FALLBACK_TICKS then
+                                G.roundTimerSent, G.sawInter, G.lastInterSecs = true, false, nil
+                                msg = "Round started: typing " .. ROUND_TIMER_COMMAND
+                                task.spawn(function() say(ROUND_TIMER_COMMAND) end)
+                            elseif G.lastInterSecs and G.lastInterSecs > COUNTDOWN_END then
+                                msg = ("Intermission text gone with %d s left (map chosen?), not a round start yet"):format(G.lastInterSecs)
+                            end
+                        end
+                    end
+                    if msg and msg ~= G.lastTimerMsg then G.lastTimerMsg = msg; setStatus(msg) end
+                end
+                local function pickSignal()
+                    local ov = getgenv().GrindRoundSignal
+                    if type(ov) == "table" and ov.path then
+                        local inst = game
+                        for part in tostring(ov.path):gmatch("[^%.]+") do
+                            local nxt = inst and inst:FindFirstChild(part)
+                            if not nxt and inst == game then pcall(function() nxt = game:GetService(part) end) end
+                            inst = nxt
+                        end
+                        if inst then
+                            local c = { inst = inst, attr = ov.attr, kind = ov.kind or "bool", score = 99 }
+                            if readSig(c) ~= nil then hook(c) return c end
+                        end
+                    end
+                    local list = discover()
+                    if list[1] then hook(list[1]) return list[1] end
+                    G.signal, G.roundActive = nil, nil
+                    return nil
+                end
+                local function getHRP()
+                    local ch = player.Character
+                    return ch and ch:FindFirstChild("HumanoidRootPart")
+                end
+                local function groundBelow(pos)
+                    local ignore = { player.Character }
+                    for _, n in ipairs({ "Rigs", "Players" }) do
+                        local f = workspace:FindFirstChild(n)
+                        if f then ignore[#ignore + 1] = f end
+                    end
+                    if G.platform then ignore[#ignore + 1] = G.platform end
+                    local params = RaycastParams.new()
+                    params.FilterType = Enum.RaycastFilterType.Exclude
+                    params.FilterDescendantsInstances = ignore
+                    local hit = workspace:Raycast(pos + Vector3.new(0, 3, 0), Vector3.new(0, -3000, 0), params)
+                    return hit and hit.Position
+                end
+                local function platformHeight()
+                    return math.clamp(tonumber(getgenv().GrindPlatformHeight) or 1500, 50, 10000)
+                end
+                local function lowMode()
+                    return type(getgenv().GrindPlatformHeight) ~= "number"  
+                end
+                local function isCharacterPart(part)
+                    local a = part
+                    while a and a ~= workspace do
+                        if a:IsA("Model") and a:FindFirstChildOfClass("Humanoid") then return true end
+                        a = a.Parent
+                    end
+                    return false
+                end
+                local function lowestSpot(hrp)
+                    local mapRoot = workspace:FindFirstChild("Map") or workspace
+                    local lowest, farthestX, n = math.huge, hrp.Position.X, 0
+                    for _, part in ipairs(mapRoot:GetDescendants()) do
+                        n += 1
+                        if n % 3000 == 0 then task.wait() end
+                        if part:IsA("BasePart") and part ~= G.platform and part.Anchored and part.CanCollide
+                            and not isCharacterPart(part) then
+                            local cf, size = part.CFrame, part.Size
+                            local halfY = (math.abs(cf.RightVector.Y) * size.X + math.abs(cf.UpVector.Y) * size.Y
+                                + math.abs(cf.LookVector.Y) * size.Z) / 2
+                            local halfX = (math.abs(cf.RightVector.X) * size.X + math.abs(cf.UpVector.X) * size.Y
+                                + math.abs(cf.LookVector.X) * size.Z) / 2
+                            lowest = math.min(lowest, part.Position.Y - halfY)
+                            farthestX = math.max(farthestX, part.Position.X + halfX)
+                        end
+                    end
+                    if lowest == math.huge then lowest = hrp.Position.Y end
+                    local destroy = workspace.FallenPartsDestroyHeight
+                    local minY = -49000
+                    if destroy == destroy and math.abs(destroy) ~= math.huge then minY = math.max(-49000, destroy + 80) end
+                    local y = math.max(lowest - 80, minY)
+                    local x = hrp.Position.X
+                    if y + 10 >= lowest then x = farthestX + 60 end
+                    return Vector3.new(x, y, hrp.Position.Z), workspace:FindFirstChild("Map")
+                end
+                local function makePlatform()
+                    local part = Instance.new("Part")
+                    part.Name = "GrindPlatform"
+                    part.Size = Vector3.new(12, 2, 12)
+                    part.Anchored = true
+                    part.CanCollide = true
+                    part.Material = Enum.Material.SmoothPlastic
+                    part.Color = Color3.fromRGB(60, 60, 70)
+                    part.Transparency = 0.2
+                    part.CFrame = CFrame.new(-1000, -1000, -1000)
+                    part.Parent = workspace
+                    return part
+                end
+                local function standCF()
+                    return CFrame.new(G.spot + Vector3.new(0, 4, 0))
+                end
+                local function guard()
+                    local hrp = getHRP()
+                    if not (hrp and G.autoGrind) or G.collecting then return end
+                    if not G.home then G.home = hrp.CFrame end
+                    G.spot = Vector3.new(-1000, -1000, -1000)
+                    if G.platform and G.platform.Parent then G.platform.Position = G.spot end
+                    if not (G.platform and G.platform.Parent) then G.platform = makePlatform() end
+                    if hrp.Anchored then hrp.Anchored = false end
+                    local d = hrp.Position - G.spot
+                    local horiz = Vector3.new(d.X, 0, d.Z).Magnitude
+                    if horiz > 12 or d.Y < 0.5 or d.Y > 14 then
+                        hrp.AssemblyLinearVelocity = Vector3.zero
+                        hrp.AssemblyAngularVelocity = Vector3.zero
+                        hrp.CFrame = standCF()
+                    end
+                end
+                local function leaveGrind()
+                    local hrp = getHRP()
+                    if hrp and G.home and G.spot then
+                        hrp.AssemblyLinearVelocity = Vector3.zero
+                        hrp.CFrame = G.home
+                    end
+                    if G.platform then pcall(function() G.platform:Destroy() end) G.platform = nil end
+                    G.spot, G.home, G.mapRef = nil, nil, nil
+                end
+                local function verifyGrind()
+                    if G.lastErr then
+                        setStatus("Error: " .. G.lastErr, true)
+                        G.lastErr = nil
+                        return
+                    end
+                    local hrp = getHRP()
+                    if not (G.autoGrind and G.spot and hrp) or G.collecting then return end
+                    local issues = {}
+                    if not (G.platform and G.platform.Parent) then issues[#issues + 1] = "platform is missing" end
+                    if hrp.Anchored then issues[#issues + 1] = "root part is anchored" end
+                    if isnetworkowner then
+                        local ok, mine = pcall(isnetworkowner, hrp)
+                        if ok and mine == false then issues[#issues + 1] = "you do not own the physics of your body" end
+                    end
+                    local off = (hrp.Position - G.spot).Magnitude
+                    if off > 25 then issues[#issues + 1] = ("the game keeps moving you away (%.0f studs)"):format(off) end
+                    if #issues == 0 then
+                        setStatus(("On the platform at Y %.0f%s: OK (platform present, you own your body)"):format(
+                            hrp.Position.Y, lowMode() and " (below the map)" or ""))
+                    else
+                        setStatus("Platform check failed: " .. table.concat(issues, "; "), true)
+                    end
+                end
+                local UserInputService = game:GetService("UserInputService")
+                local CFG = {
+                    DefaultFolders = { { "Effects", "Tickets" } },
+                    ItemMaxSize = 12, ScanItemsEvery = 3,
+                    AvoidWords = { "kill", "lava", "damage", "hurt", "hazard", "trap", "death", "deadly", "void", "spike", "acid",
+                        "poison", "laser", "checkpoint", "spawn", "door", "button", "lever", "portal", "teleport", "elevator",
+                        "barrier", "trigger", "sensor", "hitbox", "killer", "zone", "vote", "shop" },
+                    RetryAfter = 15, CollectTime = 0.75,
+                    GlorpHeadMesh = "126796723896691", GlorpTorsoMesh = "112575437499574", GlorpRootMesh = "8429608978",
+                    GlorpFollowSeconds = 12, GlorpNudgeDistance = 1.6, GlorpNudgeInterval = 0.45,
+                    GlorpTeleportInterval = 0.4, GlorpTeleportDistance = 4.5,
+                    GlorpTeleportLeadSeconds = 0.08, GlorpTeleportMaxLead = 2.5,
+                }
+                local lastTry = setmetatable({}, { __mode = "k" })
+                local blockedGlorp = setmetatable({}, { __mode = "k" })
+                local glorpCache = { t = -math.huge, found = {}, owners = {} }
+                local virtualInput, virtualInputManager
+                pcall(function() virtualInput = UserInputService:CreateVirtualInput() end)
+                pcall(function() virtualInputManager = game:GetService("VirtualInputManager") end)
+                local function resetCollect()
+                    for k in pairs(lastTry) do lastTry[k] = nil end
+                    for k in pairs(blockedGlorp) do blockedGlorp[k] = nil end
+                    G.sig, G.itemPrompt = {}, {}
+                end
+                local function wantedKinds()
+                    return true, true, true
+                end
+                local function folderPaths()
+                    local custom = getgenv().GrindCollectFolders
+                    if type(custom) == "table" and #custom > 0 then return custom end
+                    return CFG.DefaultFolders
+                end
+                local function characterParts()
+                    local char = player.Character
+                    if not char then return end
+                    local root = char:FindFirstChild("HumanoidRootPart")
+                    local humanoid = char:FindFirstChildOfClass("Humanoid")
+                    if root and humanoid and humanoid.Health > 0 then return char, root, humanoid end
+                end
+                local function belongsToCharacter(object)
+                    local a = object
+                    while a and a ~= workspace do
+                        if a:IsA("Model") and a:FindFirstChildOfClass("Humanoid") then return true end
+                        a = a.Parent
+                    end
+                    return false
+                end
+                local function playerObject(object)
+                    local a = object
+                    while a and a ~= workspace do
+                        if a:IsA("Model") and Players:GetPlayerFromCharacter(a) then return true end
+                        a = a.Parent
+                    end
+                    return false
+                end
+                local function meshId(object)
+                    if object:IsA("MeshPart") then return string.match(object.MeshId, "%d+") end
+                end
+                local function glorpBodyPart(object, bodyName, knownMesh)
+                    if not object:IsA("BasePart") then return false end
+                    if meshId(object) == knownMesh then return true end
+                    local normalized = string.lower(object.Name):gsub("[^%w]", "")
+                    return string.find(normalized, "glorpcat", 1, true) ~= nil and string.find(normalized, bodyName, 1, true) ~= nil
+                end
+                local function glorpOwner(head)
+                    if playerObject(head) then return end
+                    local a = head.Parent
+                    while a and a ~= workspace do
+                        if a:IsA("Model") then
+                            local size = a:GetExtentsSize()
+                            if math.max(size.X, size.Y, size.Z) <= 80 then  
+                                local torso, root
+                                for _, part in ipairs(a:GetDescendants()) do
+                                    if glorpBodyPart(part, "torso", CFG.GlorpTorsoMesh) then torso = part end
+                                    if meshId(part) == CFG.GlorpRootMesh then root = part end
+                                end
+                                if torso then return a, (root or a.PrimaryPart or torso) end
+                            end
+                        end
+                        a = a.Parent
+                    end
+                end
+                local function scanGlorp()
+                    if os.clock() - glorpCache.t < 2 then return glorpCache.found, glorpCache.owners end
+                    local found, owners, n = {}, {}, 0
+                    for _, object in ipairs(workspace:GetDescendants()) do
+                        n += 1
+                        if n % 4000 == 0 then task.wait() end
+                        if glorpBodyPart(object, "head", CFG.GlorpHeadMesh) then
+                            local model, root = glorpOwner(object)
+                            if model and not owners[model] then
+                                owners[model] = true
+                                found[root] = model
+                            end
+                        end
+                    end
+                    glorpCache = { t = os.clock(), found = found, owners = owners }
+                    return found, owners
+                end
+                local function avoided(inst)
+                    local words = getgenv().GrindCollectAvoid
+                    if type(words) ~= "table" then words = CFG.AvoidWords end
+                    local cur = inst
+                    for _ = 1, 4 do
+                        if not cur or cur == workspace then break end
+                        local nm = cur.Name:lower()
+                        for _, w in ipairs(words) do
+                            if nm:find(w, 1, true) then return true end
+                        end
+                        cur = cur.Parent
+                    end
+                    return false
+                end
+                local function basePartOf(inst)
+                    local p = inst.Parent
+                    if not p then return nil end
+                    if p:IsA("BasePart") then return p end
+                    if p:IsA("Attachment") and p.Parent and p.Parent:IsA("BasePart") then return p.Parent end
+                    if p:IsA("Model") then return p.PrimaryPart or p:FindFirstChildWhichIsA("BasePart", true) end
+                    return nil
+                end
+                local itemCache = { t = -math.huge, found = {} }
+                local function scanItemsMap()
+                    if os.clock() - itemCache.t < CFG.ScanItemsEvery then return itemCache.found end
+                    local found, n = {}, 0
+                    for _, d in ipairs(workspace:GetDescendants()) do
+                        n += 1
+                        if n % 4000 == 0 then task.wait() end
+                        local cls = d.ClassName
+                        if cls == "ProximityPrompt" or cls == "TouchTransmitter" then
+                            local part = basePartOf(d)
+                            if part and part ~= G.platform and not part:FindFirstAncestor("Rigs") and not part:FindFirstAncestor("Players")
+                                and not belongsToCharacter(part) and not avoided(part) then
+                                if cls == "ProximityPrompt" then
+                                    if d.Enabled and not avoided(d) then found[part] = d end
+                                else
+                                    local size = part.Size
+                                    if not part.CanCollide and math.max(size.X, size.Y, size.Z) <= CFG.ItemMaxSize
+                                        and not found[part] then
+                                        found[part] = true
+                                    end
+                                end
+                            end
+                        end
+                    end
+                    itemCache = { t = os.clock(), found = found }
+                    return found
+                end
+                local function itemSig(part)
+                    return part.ClassName .. "|" .. part.Name
+                end
+                local function scanTargets()
+                    local found, kinds = {}, {}
+                    local wantWisp, wantGlorp, wantItems = wantedKinds()
+                    if wantWisp then
+                        local function visit(object)
+                            if belongsToCharacter(object) then return end
+                            if object:IsA("BasePart") then
+                                found[object] = object
+                                kinds[object] = "Wisp"
+                            elseif object:IsA("Model") and (object.PrimaryPart or object:FindFirstChildWhichIsA("BasePart")) then
+                                local part
+                                for _, name in ipairs({ "HumanoidRootPart", "Mover", "Souls0", "Skull" }) do
+                                    local c = object:FindFirstChild(name, true)
+                                    if c and c:IsA("BasePart") then part = c break end
+                                end
+                                part = part or object.PrimaryPart or object:FindFirstChildWhichIsA("BasePart", true)
+                                if part then
+                                    found[part] = object
+                                    kinds[object] = "Wisp"
+                                end
+                            elseif object:IsA("Model") or object:IsA("Folder") then
+                                for _, child in ipairs(object:GetChildren()) do visit(child) end
+                            end
+                        end
+                        for _, path in ipairs(folderPaths()) do
+                            local container = workspace
+                            for _, name in ipairs(path) do container = container and container:FindFirstChild(name) end
+                            if container and container ~= workspace then
+                                for _, object in ipairs(container:GetChildren()) do visit(object) end
+                            end
+                        end
+                    end
+                    if wantItems then
+                        for part, how in pairs(scanItemsMap()) do
+                            if part.Parent and not found[part] then
+                                local st = G.sig[itemSig(part)]
+                                if not (st and st.fail >= 3 and st.ok == 0) then
+                                    found[part] = part
+                                    kinds[part] = "Item"
+                                    if typeof(how) == "Instance" then G.itemPrompt[part] = how end
+                                end
+                            end
+                        end
+                    end
+                    if wantGlorp then
+                        local glorps = scanGlorp()
+                        for root, owner in pairs(glorps) do
+                            found[root] = owner
+                            kinds[owner] = "GlorpCat"
+                        end
+                    end
+                    return found, kinds
+                end
+                local function sendKey(pressed, key, source)
+                    if virtualInput and (not source or source == "VirtualInput") then
+                        if pcall(function() virtualInput:SendKey(pressed, key, false) end) then return "VirtualInput" end
+                    end
+                    if virtualInputManager and (not source or source == "VirtualInputManager") then
+                        if pcall(function() virtualInputManager:SendKeyEvent(pressed, key, false, game) end) then return "VirtualInputManager" end
+                    end
+                    return false
+                end
+                local function releaseKey(m)
+                    if m.heldKey then
+                        sendKey(false, m.heldKey, m.heldSource)
+                        m.heldKey, m.heldSource = nil, nil
+                    end
+                end
+                local function glorpSide(target)
+                    local right = target.CFrame.RightVector
+                    local flat = Vector3.new(right.X, 0, right.Z)
+                    if flat.Magnitude < 0.01 then return Vector3.new(1, 0, 0) end
+                    return flat.Unit
+                end
+                local function followTeleport(m, now)
+                    local position = m.target.Position
+                    local dt = math.max(now - m.sampleTime, 0.001)
+                    local velocity = (position - m.samplePosition) * (1 / dt)
+                    m.samplePosition, m.sampleTime = position, now
+                    m.estimatedVelocity = m.estimatedVelocity * 0.7 + velocity * 0.3
+                    local offset = m.root.Position - position
+                    local distance = Vector3.new(offset.X, 0, offset.Z).Magnitude
+                    if now - m.lastTeleport < CFG.GlorpTeleportInterval then return end
+                    if distance < CFG.GlorpTeleportDistance and math.abs(offset.Y) < 5 then return end
+                    local lead = Vector3.new(m.estimatedVelocity.X, 0, m.estimatedVelocity.Z) * CFG.GlorpTeleportLeadSeconds
+                    if lead.Magnitude > CFG.GlorpTeleportMaxLead then lead = lead.Unit * CFG.GlorpTeleportMaxLead end
+                    m.side = glorpSide(m.target)
+                    local arrival = position + lead + m.side * CFG.GlorpNudgeDistance + Vector3.new(0, 2, 0)
+                    releaseKey(m)  
+                    m.root.CFrame = CFrame.new(arrival) * m.root.CFrame.Rotation
+                    m.root.AssemblyLinearVelocity = Vector3.new(0, -2, 0)
+                    m.lastTeleport, m.started = now, now
+                    m.teleports += 1
+                end
+                local function nudge(m)
+                    if UserInputService:GetFocusedTextBox() then releaseKey(m) return end  
+                    if m.root.Anchored then m.failure = "your character is anchored" return end
+                    local elapsed = os.clock() - m.started
+                    local phase = math.floor(elapsed / CFG.GlorpNudgeInterval) % 2
+                    local sign = phase == 0 and -1 or 1
+                    local goal = m.target.Position + m.side * (CFG.GlorpNudgeDistance * sign)
+                    local delta = goal - m.root.Position
+                    local horizontal = Vector3.new(delta.X, 0, delta.Z)
+                    if horizontal.Magnitude <= 0.2 then releaseKey(m) return end
+                    local direction = horizontal.Unit
+                    local camera = workspace.CurrentCamera
+                    if not camera then return end
+                    local look, right = camera.CFrame.LookVector, camera.CFrame.RightVector
+                    local forward = Vector3.new(look.X, 0, look.Z)
+                    local sideways = Vector3.new(right.X, 0, right.Z)
+                    if sideways.Magnitude < 0.01 then sideways = Vector3.new(1, 0, 0) end
+                    sideways = sideways.Unit
+                    if forward.Magnitude < 0.01 then forward = Vector3.new(sideways.Z, 0, -sideways.X) end
+                    forward = forward.Unit
+                    local front, side = direction:Dot(forward), direction:Dot(sideways)
+                    local key
+                    if math.abs(front) >= math.abs(side) then key = front >= 0 and Enum.KeyCode.W or Enum.KeyCode.S
+                    else key = side >= 0 and Enum.KeyCode.D or Enum.KeyCode.A end
+                    if m.heldKey ~= key then
+                        releaseKey(m)
+                        local source = sendKey(true, key)
+                        if source then m.heldKey, m.heldSource = key, source
+                        else m.failure = "the executor refused the key input" end
+                    end
+                end
+                -- Evade mengabaikan MoveTo, jadi jalan pakai tombol WASD relatif terhadap kamera
+                local walkKeys = {} -- [KeyCode] = sumber input yang sedang menahan tombol
+                local function setKey(key, down)
+                    if down and not walkKeys[key] then
+                        walkKeys[key] = sendKey(true, key) or nil
+                        if not walkKeys[key] then G.lastErr = "executor menolak input tombol" end
+                    elseif not down and walkKeys[key] then
+                        sendKey(false, key, walkKeys[key])
+                        walkKeys[key] = nil
+                    end
+                end
+                local function stopKeys()
+                    for _, key in ipairs({ Enum.KeyCode.W, Enum.KeyCode.A, Enum.KeyCode.S, Enum.KeyCode.D, Enum.KeyCode.Left, Enum.KeyCode.Right }) do setKey(key, false) end
+                end
+                local function steer(root, goal)
+                    local camera = workspace.CurrentCamera
+                    local delta = Vector3.new(goal.X - root.Position.X, 0, goal.Z - root.Position.Z)
+                    if UserInputService:GetFocusedTextBox() or not camera or delta.Magnitude < 0.5 then stopKeys() return end
+                    local right = camera.CFrame.RightVector
+                    local side = Vector3.new(right.X, 0, right.Z).Unit
+                    local forward = Vector3.new(side.Z, 0, -side.X)
+                    local dir = delta.Unit
+                    -- putar kamera pakai tombol panah kiri / kanan
+                    local angle = math.atan2(forward:Cross(dir).Y, forward:Dot(dir))
+                    setKey(Enum.KeyCode.Left, angle > math.rad(10))
+                    setKey(Enum.KeyCode.Right, angle < -math.rad(10))
+                    -- tombol mengikuti arah kamera saat ini, jadi tetap jalan benar walau kamera belum berputar
+                    local f, s = dir:Dot(forward), dir:Dot(side)
+                    setKey(Enum.KeyCode.W, f > 0.38)
+                    setKey(Enum.KeyCode.S, f < -0.38)
+                    setKey(Enum.KeyCode.D, s > 0.38)
+                    setKey(Enum.KeyCode.A, s < -0.38)
+                end
+                -- jalan kaki mengikuti path; true kalau sudah sampai di dekat item
+                local function walkTo(char, root, humanoid, target, object)
+                    local deadline = os.clock() + 25
+                    local function alive()
+                        return not G.dead and G.autoCollect and settings.collectMethod == "Pathfinding" and player.Character == char
+                            and humanoid.Health > 0 and target:IsDescendantOf(workspace) and object:IsDescendantOf(workspace)
+                    end
+                    local function flat(v) return Vector3.new(v.X, 0, v.Z).Magnitude end
+                    local function near()
+                        local d = target.Position - root.Position
+                        return flat(d) <= 3 and math.abs(d.Y) <= 8
+                    end
+                    while alive() and os.clock() < deadline do
+                        if near() then return true end
+                        local path = game:GetService("PathfindingService"):CreatePath({
+                            AgentRadius = 2, AgentHeight = 5, AgentCanJump = true, WaypointSpacing = 4,
+                        })
+                        local from = target.Position
+                        stopKeys()
+                        local ok = pcall(function() path:ComputeAsync(root.Position, groundBelow(from) or from) end)
+                        if not ok or path.Status ~= Enum.PathStatus.Success then return false end
+                        local stuck = false
+                        local wps = path:GetWaypoints()
+                        for i, wp in ipairs(wps) do
+                            if i > 1 then
+                                if wp.Action == Enum.PathWaypointAction.Jump then humanoid.Jump = true end
+                                local seg = wp.Position - wps[i - 1].Position
+                                seg = Vector3.new(seg.X, 0, seg.Z)
+                                -- sudah lewat titik ini (searah jalur): jangan balik lagi
+                                local function passed()
+                                    local d = root.Position - wp.Position
+                                    return flat(d) < 12 and d:Dot(seg) > 0
+                                end
+                                local t = os.clock()
+                                while alive() and not near() and not passed() and flat(wp.Position - root.Position) > 4 do
+                                    if os.clock() - t > 1.5 then
+                                        humanoid.Jump = true
+                                        stuck = true
+                                        break
+                                    end
+                                    steer(root, wp.Position)
+                                    task.wait()
+                                end
+                            end
+                            if stuck or not alive() or near() or (target.Position - from).Magnitude > 6 then break end
+                        end
+                        if alive() and not near() then
+                            local untilT = os.clock() + 0.4
+                            while alive() and not near() and os.clock() < untilT do
+                                steer(root, target.Position)
+                                task.wait()
+                            end
+                        end
+                    end
+                    return alive() and near()
+                end
+                local function collectWalk(char, root, humanoid, chosen, object, kind)
+                    G.collecting = true
+                    local ok, err = pcall(function()
+                        setStatus(("Berjalan ke %s: %s"):format(kind, object.Name))
+                        local reached = walkTo(char, root, humanoid, chosen, object)
+                        stopKeys()
+                        if reached then
+                            if type(firetouchinterest) == "function" then
+                                pcall(function()
+                                    firetouchinterest(root, chosen, 0)
+                                    task.wait(0.1)
+                                    firetouchinterest(root, chosen, 1)
+                                end)
+                            end
+                            local prompt = G.itemPrompt[chosen] or object:FindFirstChildWhichIsA("ProximityPrompt", true)
+                            if prompt and prompt.Parent and prompt.Enabled and type(fireproximityprompt) == "function" then
+                                pcall(fireproximityprompt, prompt)
+                            end
+                            task.wait(CFG.CollectTime)
+                        end
+                        if not object:IsDescendantOf(workspace) then
+                            setStatus(("%s %s: terambil"):format(kind, object.Name))
+                        elseif reached then
+                            setStatus(("%s %s: sudah sampai tapi belum terambil"):format(kind, object.Name), true)
+                        else
+                            setStatus(("%s %s: tidak ada jalur, dicoba lagi nanti"):format(kind, object.Name), true)
+                        end
+                    end)
+                    if not ok then G.lastErr = tostring(err) end
+                    stopKeys()
+                    G.collecting = false
+                end
+                local function collectTick()
+                    if not G.autoCollect then return end
+                    local char, root, humanoid = characterParts()
+                    if not root then return end
+                    local targets, kinds = scanTargets()
+                    local now = os.clock()
+                    local chosen, object, nearest, chosenTried
+                    for part, owner in pairs(targets) do
+                        local prev = lastTry[owner]
+                        if part:IsDescendantOf(workspace) and owner:IsDescendantOf(workspace) and not blockedGlorp[owner]
+                            and now - (prev or -math.huge) >= CFG.RetryAfter then
+                            local distance = (part.Position - root.Position).Magnitude
+                            local tried = prev ~= nil
+                            if not chosen or (chosenTried and not tried) or (chosenTried == tried and distance < nearest) then
+                                chosen, object, nearest, chosenTried = part, owner, distance, tried
+                            end
+                        end
+                    end
+                    if not chosen then return end
+                    local kind = kinds[object] or "Wisp"
+                    lastTry[object] = now
+                    if settings.collectMethod == "Pathfinding" then
+                        if G.autoGrind then
+                            setStatus("Pathfinding tidak bisa dari platform. Matikan Auto grind dulu.", true)
+                        else
+                            collectWalk(char, root, humanoid, chosen, object, kind)
+                        end
+                        return
+                    end
+                    local startCF = root.CFrame
+                    G.collecting = true  
+                    local motion
+                    local noclip, solid = nil, {}
+                    local ok, err = pcall(function()
+                        setStatus(("Collecting %s: %s"):format(kind, object.Name))
+                        local offset = Vector3.new(0, -3, 0) -- di bawah item (boleh tembus lantai)
+                        if kind == "GlorpCat" then offset = glorpSide(chosen) * CFG.GlorpNudgeDistance + Vector3.new(0, 2, 0) end
+                        root.CFrame = CFrame.new(chosen.Position + offset)
+                        root.AssemblyLinearVelocity = Vector3.new(0, -4, 0)
+                        if kind == "GlorpCat" then
+                            local t0 = os.clock()
+                            motion = { root = root, target = chosen, side = glorpSide(chosen), started = t0, lastTeleport = t0,
+                                sampleTime = t0, samplePosition = chosen.Position, estimatedVelocity = Vector3.zero, teleports = 0 }
+                        else
+                            -- tahan badan di bawah item: tanpa tabrakan supaya tidak terdorong keluar dari lantai
+                            noclip = RunService.Stepped:Connect(function()
+                                for _, p in ipairs(char:GetDescendants()) do
+                                    if p:IsA("BasePart") and p.CanCollide then
+                                        solid[p] = true
+                                        p.CanCollide = false
+                                    end
+                                end
+                                root.CFrame = CFrame.new(chosen.Position + offset)
+                                root.AssemblyLinearVelocity = Vector3.zero
+                            end)
+                        end
+                        if type(firetouchinterest) == "function" then
+                            pcall(function()
+                                firetouchinterest(root, chosen, 0)
+                                task.wait(0.1)
+                                firetouchinterest(root, chosen, 1)
+                            end)
+                        end
+                        if type(fireproximityprompt) == "function" then
+                            for _, prompt in ipairs(object:GetDescendants()) do
+                                if prompt:IsA("ProximityPrompt") and prompt.Enabled then pcall(fireproximityprompt, prompt) end
+                            end
+                            local own = G.itemPrompt[chosen]
+                            if own and own.Parent and own.Enabled then pcall(fireproximityprompt, own) end
+                        end
+                        local finishAt = os.clock() + (kind == "GlorpCat" and CFG.GlorpFollowSeconds or CFG.CollectTime)
+                        while os.clock() < finishAt do
+                            if G.dead or not G.autoCollect or player.Character ~= char or humanoid.Health <= 0 then break end
+                            if not chosen:IsDescendantOf(workspace) or not object:IsDescendantOf(workspace) then break end
+                            if motion then
+                                followTeleport(motion, os.clock())
+                                nudge(motion)
+                                if motion.failure then break end
+                                task.wait()
+                            else
+                                task.wait(0.1)
+                            end
+                        end
+                    end)
+                    if noclip then noclip:Disconnect() end
+                    for p in pairs(solid) do p.CanCollide = true end
+                    if motion then
+                        releaseKey(motion)
+                        pcall(function()
+                            humanoid:Move(Vector3.zero, false)
+                            local v = root.AssemblyLinearVelocity
+                            root.AssemblyLinearVelocity = Vector3.new(0, v.Y, 0)
+                        end)
+                    end
+                    if not ok then G.lastErr = tostring(err) end
+                    if kind == "GlorpCat" then
+                        if object:IsDescendantOf(workspace) then
+                            blockedGlorp[object] = true  
+                            setStatus("GlorpCat not taken" .. ((motion and motion.failure) and (": " .. motion.failure) or "")
+                                .. ". Skipped; switch Auto collect off/on to try again.", true)
+                        else
+                            setStatus("GlorpCat gone from the map (picked up)")
+                        end
+                    else
+                        local gone = not object:IsDescendantOf(workspace)
+                        if kind == "Item" then
+                            local key = itemSig(chosen)
+                            local st = G.sig[key] or { ok = 0, fail = 0 }
+                            G.sig[key] = st
+                            if gone then st.ok += 1 else st.fail += 1 end
+                            if st.fail >= 3 and st.ok == 0 then
+                                setStatus(("Item '%s' never disappears after 3 tries: not collectible, skipped from now on"):format(chosen.Name), true)
+                            else
+                                setStatus(("Item %s: %s"):format(chosen.Name, gone and "collected (gone)" or "tried, still there"))
+                            end
+                        else
+                            setStatus(("%s %s: done (%s)"):format(kind, object.Name, gone and "gone" or "still there"))
+                        end
+                    end
+                    local back = getHRP()
+                    if back then
+                        back.AssemblyLinearVelocity = Vector3.zero
+                        back.CFrame = (G.autoGrind and G.spot) and standCF() or homeCF or startCF
+                    end
+                    G.collecting = false
+                end
+              local function startLoop(name, active, fn, interval)
+                    if G.loops[name] then return end
+                    G.loops[name] = true
+                    task.spawn(function()
+                        while active() and not G.dead do
+                            local ok, err = pcall(fn)
+                            if not ok then G.lastErr = tostring(err) end
+                            task.wait(interval)
+                        end
+                        G.loops[name] = false
+                    end)
+                end
+              refreshRun = function()
+                    local chat = G.autoTimer or G.autoSpecialRound or G.autoShortRound
+                    if G.autoGrind then
+                        startLoop("guard", function() return G.autoGrind end, guard, 0.25)
+                        startLoop("verify", function() return G.autoGrind end, verifyGrind, 1)
+                    elseif G.spot then
+                        leaveGrind()
+                        setStatus("Auto grind off: back at your original spawn.")
+                    end
+                    if G.autoCollect then
+                        if not G.loops.collect then resetCollect() end
+                        startLoop("collect", function() return G.autoCollect end, collectTick, 0.3)
+                        -- lompat tiap 1 detik selama karakter berjalan
+                        startLoop("bhop", function() return G.autoCollect end, function()
+                            if not next(walkKeys) or UI._rebinding -- hanya saat sedang berjalan (WASD ditahan)
+                                or UserInputService:GetFocusedTextBox() then return end
+                            local source = sendKey(true, Enum.KeyCode.Space)
+                            if source then
+                                task.wait(0.03)
+                                sendKey(false, Enum.KeyCode.Space, source)
+                            end
+                        end, 1.75) -- jeda antar lompatan (detik)
+                    end
+                    if chat then
+                        if not G.signalTried then
+                            G.signalTried = true
+                            task.spawn(function()
+                                local c = pickSignal()
+                                if G.dead then return end
+                                if c then
+                                    setStatus("Round signal: " .. sigName(c) .. (G.roundActive == nil and ""
+                                        or (G.roundActive and "  | now: round" or "  | now: intermission")))
+                                else
+                                    setStatus("No round signal in the game: reading the on-screen intermission text instead.", true)
+                                end
+                            end)
+                        end
+                        startLoop("timer", function() return G.autoTimer or G.autoSpecialRound or G.autoShortRound end, timerTick, 0.5)
+                    end
+                    if not (G.autoGrind or G.autoTimer or G.autoSpecialRound or G.autoShortRound or G.autoCollect) then
+                        if G.sigConn then G.sigConn:Disconnect() G.sigConn = nil end
+                        G.signalTried = false
+                        G.signal = nil
+                        G.timerSent, G.specialSent, G.lastSecs, G.interTicks, G.interLabel, G.timerLabel, G.lastTimerMsg = false, false, nil, 0, nil, nil, nil
+                        G.sawInter, G.roundTimerSent, G.lastInterSecs = false, false, nil
+                        setStatus("Everything is off.")
+                    end
+                end
+                local gbtn = gpage:AddButtons({
+                    { Text = "Scan items", Color = "Primary", Desc = "Count what Auto collect can find right now (details in the console)",
+                      Keywords = "grind collect scan items names" },
+                })
+                gbtn[1].MouseButton1Click:Connect(function()
+                    task.spawn(function()
+                        setStatus("Scanning the map for collectibles…")
+                        glorpCache.t = -math.huge
+                        itemCache.t = -math.huge
+                        local targets, kinds = scanTargets()
+                        local counts, names = { Wisp = 0, GlorpCat = 0, Item = 0 }, {}
+                        for _, owner in pairs(targets) do
+                            local k = kinds[owner]
+                            counts[k] += 1
+                            local label = k .. ": " .. owner.Name
+                            names[label] = (names[label] or 0) + 1
+                        end
+                        local rows = {}
+                        for nm, c in pairs(names) do rows[#rows + 1] = { nm, c } end
+                        table.sort(rows, function(a, b) return a[2] > b[2] end)
+                        for i2, r in ipairs(rows) do
+                            if i2 > 30 then break end
+                            rawPrint("[Grind]", r[1], "x" .. r[2])
+                        end
+                        local skipped = {}
+                        for key, st in pairs(G.sig) do
+                            if st.fail >= 3 and st.ok == 0 then skipped[#skipped + 1] = key end
+                        end
+                        setStatus(("Found %d item folder entries, %d map items, %d GlorpCat%s"):format(
+                            counts.Wisp, counts.Item, counts.GlorpCat,
+                            #skipped > 0 and (" | learned to skip: " .. table.concat(skipped, ", ")) or ""))
+                    end)
+                end)
+                UX.grindStop = function()
+                    G.dead = true
+                    G.autoGrind, G.autoTimer, G.autoSpecialRound, G.autoShortRound, G.autoCollect = false, false, false, false, false
+                    if G.sigConn then G.sigConn:Disconnect() G.sigConn = nil end
+                    pcall(leaveGrind)
+                end
+            end
+            UX.buildGrind()
+
+            local keyPage = UI:AddPage("Keybinds")
+            local keyButtons = keyPage:AddButtons({
+                { Text = "Minimize key: " .. UI.ToggleKey.Name, Color = "Primary", Desc = "Click, then press a key to change the minimize hotkey", Keywords = "keybind hotkey minimize rebind" },
+                { Text = "Reset to G", Color = "Secondary", Desc = "Restore G as the minimize key", Keywords = "reset keybind default" },
+            })
+            local keyStatus = keyPage:AddStatus()
+            keyStatus.Set("Click the first button, then press the new key.")
+            keyButtons[1].MouseButton1Click:Connect(function()
+                UI._rebinding = true
+                keyButtons[1].Text = "Press a key..."
+                keyStatus.Set("Press any keyboard key to bind minimize.")
+            end)
+            keyButtons[2].MouseButton1Click:Connect(function()
+                UI._rebinding = false
+                UI.ToggleKey = DEFAULT_KEY
+                keyButtons[1].Text = "Minimize key: " .. DEFAULT_KEY.Name
+                pcall(function() if writefile then writefile(MINIMIZE_KEY_FILE, DEFAULT_KEY.Name) end end)
+                keyStatus.Set("Minimize key reset to " .. DEFAULT_KEY.Name .. ".")
+            end)
+            table.insert(UI._conns, game:GetService("UserInputService").InputBegan:Connect(function(input)
+                if not UI._rebinding or input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+                if input.KeyCode == Enum.KeyCode.Escape then
+                    UI._rebinding = false
+                    keyButtons[1].Text = "Minimize key: " .. UI.ToggleKey.Name
+                    keyStatus.Set("Key change cancelled.")
+                    return
+                end
+                if input.KeyCode == Enum.KeyCode.Unknown then return end
+                UI.ToggleKey = input.KeyCode
+                UI._rebinding = false
+                keyButtons[1].Text = "Minimize key: " .. input.KeyCode.Name
+                keyStatus.Set("Minimize key saved: " .. input.KeyCode.Name)
+                pcall(function() if writefile then writefile(MINIMIZE_KEY_FILE, input.KeyCode.Name) end end)
+            end))
+            do -- keybind Auto collect
+                local FILE = "EvadeNeeds_Grind_CollectKey.txt"
+                local collectKey, waiting = Enum.KeyCode.H, false
+                pcall(function()
+                    if isfile and isfile(FILE) then collectKey = Enum.KeyCode[readfile(FILE)] or collectKey end
+                end)
+                local button = keyPage:AddButtons({
+                    { Text = "Auto collect key: " .. collectKey.Name, Color = "Primary", Desc = "Click, then press a key to toggle Auto collect", Keywords = "keybind hotkey auto collect" },
+                })[1]
+                button.MouseButton1Click:Connect(function()
+                    waiting = true
+                    button.Text = "Press a key... (Esc to cancel)"
+                end)
+                table.insert(UI._conns, game:GetService("UserInputService").InputBegan:Connect(function(input, processed)
+                    if input.UserInputType ~= Enum.UserInputType.Keyboard then return end
+                    local key = input.KeyCode
+                    if waiting then
+                        -- W A S D Space dipakai script untuk berjalan, tidak boleh jadi keybind
+                        local used = { W = true, A = true, S = true, D = true, Space = true, Left = true, Right = true, Unknown = true }
+                        if used[key.Name] or key == UI.ToggleKey then return end
+                        waiting = false
+                        if key ~= Enum.KeyCode.Escape then
+                            collectKey = key
+                            pcall(function() if writefile then writefile(FILE, key.Name) end end)
+                        end
+                        button.Text = "Auto collect key: " .. collectKey.Name
+                    elseif not processed and not UI._rebinding and key == collectKey and UX.toggleCollect then
+                        UX.toggleCollect()
+                    end
+                end))
+            end
+            getgenv().EvadeGrindUI = { destroy = function() UI:Destroy() end }
+            task.delay(1.4, function()
+                pcall(function()
+                    UI:Notify(("Welcome, %s  ·  press %s to hide"):format(player.DisplayName,
+                        UI.ToggleKey and UI.ToggleKey.Name or "G"))
+                end)
+            end)
