@@ -1211,8 +1211,8 @@ local Players = game:GetService("Players")
                 end
                 toggleRow("2 min round", "Types " .. ROUND_TIMER_COMMAND .. " a few seconds after every round starts",
                     "grind round timer 2 min two minute short 121", "autoShortRound")
-                local collectSwitch = toggleRow("Auto collect", "Collects every pick-up it can find: item folders, map items, GlorpCat",
-                    "grind collect wisp glorp glorpcat items ticket event pickup", "autoCollect")
+                local collectSwitch = toggleRow("Auto collect", "Collects pick-ups and event NPCs: item folders, map items, NPCs",
+                    "grind collect wisp items ticket event pickup npc elf", "autoCollect")
                 UX.toggleCollect = function()
                     collectSwitch.Set(not collectSwitch.Get())
                     UI:Notify("Auto collect " .. (collectSwitch.Get() and "ON" or "OFF"))
@@ -1699,20 +1699,23 @@ local Players = game:GetService("Players")
                         "poison", "laser", "checkpoint", "spawn", "door", "button", "lever", "portal", "teleport", "elevator",
                         "barrier", "trigger", "sensor", "hitbox", "killer", "zone", "vote", "shop" },
                     RetryAfter = 5, CollectTime = 0.75,
-                    GlorpHeadMesh = "126796723896691", GlorpTorsoMesh = "112575437499574", GlorpRootMesh = "8429608978",
-                    GlorpFollowSeconds = 12, GlorpNudgeDistance = 1.6, GlorpNudgeInterval = 0.45,
-                    GlorpTeleportInterval = 0.4, GlorpTeleportDistance = 4.5,
-                    GlorpTeleportLeadSeconds = 0.08, GlorpTeleportMaxLead = 2.5,
+                    -- NPCs to collect: model names in lowercase letters/digits. Extend with getgenv().GrindCollectNPCs = { "name" }
+                    NpcNames = { "glorpcat", "elf" },
+                    -- mesh ids for NPCs whose parts have no readable names
+                    NpcHeadMesh = "126796723896691", NpcTorsoMesh = "112575437499574", NpcRootMesh = "8429608978",
+                    NpcFollowSeconds = 12, NpcNudgeDistance = 1.6, NpcNudgeInterval = 0.45,
+                    NpcTeleportInterval = 0.4, NpcTeleportDistance = 4.5,
+                    NpcTeleportLeadSeconds = 0.08, NpcTeleportMaxLead = 2.5,
                 }
                 local lastTry = setmetatable({}, { __mode = "k" })
-                local blockedGlorp = setmetatable({}, { __mode = "k" })
-                local glorpCache = { t = -math.huge, found = {}, owners = {} }
+                local blockedNpc = setmetatable({}, { __mode = "k" })
+                local npcCache = { t = -math.huge, found = {}, owners = {} }
                 local virtualInput, virtualInputManager
                 pcall(function() virtualInput = UserInputService:CreateVirtualInput() end)
                 pcall(function() virtualInputManager = game:GetService("VirtualInputManager") end)
                 local function resetCollect()
                     for k in pairs(lastTry) do lastTry[k] = nil end
-                    for k in pairs(blockedGlorp) do blockedGlorp[k] = nil end
+                    for k in pairs(blockedNpc) do blockedNpc[k] = nil end
                     G.sig, G.itemPrompt = {}, {}
                 end
                 local function wantedKinds()
@@ -1749,13 +1752,41 @@ local Players = game:GetService("Players")
                 local function meshId(object)
                     if object:IsA("MeshPart") then return string.match(object.MeshId, "%d+") end
                 end
-                local function glorpBodyPart(object, bodyName, knownMesh)
+                local npcList = {} -- active NPC names, refreshed on every scan
+                local function npcNames()
+                    local custom = getgenv().GrindCollectNPCs
+                    local list = (type(custom) == "table" and #custom > 0) and custom or CFG.NpcNames
+                    local out = {}
+                    for _, name in ipairs(list) do out[#out + 1] = (string.lower(tostring(name)):gsub("[^%w]", "")) end
+                    return out
+                end
+                -- model named exactly like a wanted NPC ("Elf", "Elf2"), so "Shelf" does not match "elf"
+                local function npcModelMatch(model)
+                    local name = (string.lower(model.Name):gsub("[^%w]", ""))
+                    for _, want in ipairs(npcList) do
+                        if name == want or string.match(name, "^" .. want .. "%d+$") then return true end
+                    end
+                    return false
+                end
+                local function ownedByNpc(model, owners)
+                    local a = model.Parent
+                    while a and a ~= workspace do
+                        if owners[a] then return true end
+                        a = a.Parent
+                    end
+                    return false
+                end
+                local function npcBodyPart(object, bodyName, knownMesh)
                     if not object:IsA("BasePart") then return false end
                     if meshId(object) == knownMesh then return true end
                     local normalized = string.lower(object.Name):gsub("[^%w]", "")
-                    return string.find(normalized, "glorpcat", 1, true) ~= nil and string.find(normalized, bodyName, 1, true) ~= nil
+                    if not string.find(normalized, bodyName, 1, true) then return false end
+                    for _, name in ipairs(npcList) do
+                        if string.find(normalized, name, 1, true) then return true end
+                    end
+                    return false
                 end
-                local function glorpOwner(head)
+                local function npcOwner(head)
                     if playerObject(head) then return end
                     local a = head.Parent
                     while a and a ~= workspace do
@@ -1764,8 +1795,8 @@ local Players = game:GetService("Players")
                             if math.max(size.X, size.Y, size.Z) <= 80 then  
                                 local torso, root
                                 for _, part in ipairs(a:GetDescendants()) do
-                                    if glorpBodyPart(part, "torso", CFG.GlorpTorsoMesh) then torso = part end
-                                    if meshId(part) == CFG.GlorpRootMesh then root = part end
+                                    if npcBodyPart(part, "torso", CFG.NpcTorsoMesh) then torso = part end
+                                    if meshId(part) == CFG.NpcRootMesh then root = part end
                                 end
                                 if torso then return a, (root or a.PrimaryPart or torso) end
                             end
@@ -1773,21 +1804,34 @@ local Players = game:GetService("Players")
                         a = a.Parent
                     end
                 end
-                local function scanGlorp()
-                    if os.clock() - glorpCache.t < 2 then return glorpCache.found, glorpCache.owners end
+                local function scanNpcs()
+                    if os.clock() - npcCache.t < 2 then return npcCache.found, npcCache.owners end
+                    npcList = npcNames()
                     local found, owners, n = {}, {}, 0
                     for _, object in ipairs(workspace:GetDescendants()) do
                         n += 1
                         if n % 4000 == 0 then task.wait() end
-                        if glorpBodyPart(object, "head", CFG.GlorpHeadMesh) then
-                            local model, root = glorpOwner(object)
+                        if object:IsA("Model") then
+                            -- skip the copies in Rigs / PlayerCache: the real NPC lives in Players
+                            if npcModelMatch(object) and not owners[object] and not playerObject(object) and not ownedByNpc(object, owners)
+                                and not object:FindFirstAncestor("Rigs") and not object:FindFirstAncestor("PlayerCache") then
+                                local size = object:GetExtentsSize()
+                                local root = object:FindFirstChild("HumanoidRootPart") or object.PrimaryPart
+                                    or object:FindFirstChildWhichIsA("BasePart", true)
+                                if root and math.max(size.X, size.Y, size.Z) <= 80 then
+                                    owners[object] = true
+                                    found[root] = object
+                                end
+                            end
+                        elseif npcBodyPart(object, "head", CFG.NpcHeadMesh) then
+                            local model, root = npcOwner(object)
                             if model and not owners[model] then
                                 owners[model] = true
                                 found[root] = model
                             end
                         end
                     end
-                    glorpCache = { t = os.clock(), found = found, owners = owners }
+                    npcCache = { t = os.clock(), found = found, owners = owners }
                     return found, owners
                 end
                 local function avoided(inst)
@@ -1844,7 +1888,7 @@ local Players = game:GetService("Players")
                 end
                 local function scanTargets()
                     local found, kinds = {}, {}
-                    local wantWisp, wantGlorp, wantItems = wantedKinds()
+                    local wantWisp, wantNpc, wantItems = wantedKinds()
                     if wantWisp then
                         local function visit(object)
                             if belongsToCharacter(object) then return end
@@ -1886,11 +1930,11 @@ local Players = game:GetService("Players")
                             end
                         end
                     end
-                    if wantGlorp then
-                        local glorps = scanGlorp()
-                        for root, owner in pairs(glorps) do
+                    if wantNpc then
+                        local npcs = scanNpcs()
+                        for root, owner in pairs(npcs) do
                             found[root] = owner
-                            kinds[owner] = "GlorpCat"
+                            kinds[owner] = "NPC"
                         end
                     end
                     return found, kinds
@@ -1910,7 +1954,7 @@ local Players = game:GetService("Players")
                         m.heldKey, m.heldSource = nil, nil
                     end
                 end
-                local function glorpSide(target)
+                local function npcSide(target)
                     local right = target.CFrame.RightVector
                     local flat = Vector3.new(right.X, 0, right.Z)
                     if flat.Magnitude < 0.01 then return Vector3.new(1, 0, 0) end
@@ -1924,12 +1968,12 @@ local Players = game:GetService("Players")
                     m.estimatedVelocity = m.estimatedVelocity * 0.7 + velocity * 0.3
                     local offset = m.root.Position - position
                     local distance = Vector3.new(offset.X, 0, offset.Z).Magnitude
-                    if now - m.lastTeleport < CFG.GlorpTeleportInterval then return end
-                    if distance < CFG.GlorpTeleportDistance and math.abs(offset.Y) < 5 then return end
-                    local lead = Vector3.new(m.estimatedVelocity.X, 0, m.estimatedVelocity.Z) * CFG.GlorpTeleportLeadSeconds
-                    if lead.Magnitude > CFG.GlorpTeleportMaxLead then lead = lead.Unit * CFG.GlorpTeleportMaxLead end
-                    m.side = glorpSide(m.target)
-                    local arrival = position + lead + m.side * CFG.GlorpNudgeDistance + Vector3.new(0, 2, 0)
+                    if now - m.lastTeleport < CFG.NpcTeleportInterval then return end
+                    if distance < CFG.NpcTeleportDistance and math.abs(offset.Y) < 5 then return end
+                    local lead = Vector3.new(m.estimatedVelocity.X, 0, m.estimatedVelocity.Z) * CFG.NpcTeleportLeadSeconds
+                    if lead.Magnitude > CFG.NpcTeleportMaxLead then lead = lead.Unit * CFG.NpcTeleportMaxLead end
+                    m.side = npcSide(m.target)
+                    local arrival = position + lead + m.side * CFG.NpcNudgeDistance + Vector3.new(0, 2, 0)
                     releaseKey(m)  
                     m.root.CFrame = CFrame.new(arrival) * m.root.CFrame.Rotation
                     m.root.AssemblyLinearVelocity = Vector3.new(0, -2, 0)
@@ -1940,9 +1984,9 @@ local Players = game:GetService("Players")
                     if UserInputService:GetFocusedTextBox() then releaseKey(m) return end  
                     if m.root.Anchored then m.failure = "your character is anchored" return end
                     local elapsed = os.clock() - m.started
-                    local phase = math.floor(elapsed / CFG.GlorpNudgeInterval) % 2
+                    local phase = math.floor(elapsed / CFG.NpcNudgeInterval) % 2
                     local sign = phase == 0 and -1 or 1
-                    local goal = m.target.Position + m.side * (CFG.GlorpNudgeDistance * sign)
+                    local goal = m.target.Position + m.side * (CFG.NpcNudgeDistance * sign)
                     local delta = goal - m.root.Position
                     local horizontal = Vector3.new(delta.X, 0, delta.Z)
                     if horizontal.Magnitude <= 0.2 then releaseKey(m) return end
@@ -1969,6 +2013,8 @@ local Players = game:GetService("Players")
                 end
                 -- Evade ignores MoveTo, so walking presses WASD relative to the camera
                 local walkKeys = {} -- [KeyCode] = input source currently holding the key
+                -- aligned: camera faces the target (W only, no strafing); bend: upcoming turn in degrees
+                local walkState = { aligned = false, bend = 0 }
                 local function setKey(key, down)
                     if down and not walkKeys[key] then
                         walkKeys[key] = sendKey(true, key) or nil
@@ -1980,6 +2026,7 @@ local Players = game:GetService("Players")
                 end
                 local function stopKeys()
                     for _, key in ipairs({ Enum.KeyCode.W, Enum.KeyCode.A, Enum.KeyCode.S, Enum.KeyCode.D, Enum.KeyCode.Left, Enum.KeyCode.Right }) do setKey(key, false) end
+                    walkState.aligned = false
                 end
                 local function steer(root, goal)
                     local camera = workspace.CurrentCamera
@@ -1999,6 +2046,7 @@ local Players = game:GetService("Players")
                     setKey(Enum.KeyCode.S, f < -0.38)
                     setKey(Enum.KeyCode.D, s > 0.38)
                     setKey(Enum.KeyCode.A, s < -0.38)
+                    walkState.aligned = math.abs(angle) < math.rad(8)
                 end
                 -- follow a path on foot; true once close to the item
                 local function walkTo(char, root, humanoid, target, object)
@@ -2040,6 +2088,15 @@ local Players = game:GetService("Players")
                                         stuck = true
                                         break
                                     end
+                                    local nxt = wps[i + 1]
+                                    walkState.bend = 0
+                                    if nxt and flat(wp.Position - root.Position) < 10 then
+                                        local nseg = nxt.Position - wp.Position
+                                        nseg = Vector3.new(nseg.X, 0, nseg.Z)
+                                        if seg.Magnitude > 0.1 and nseg.Magnitude > 0.1 then
+                                            walkState.bend = math.deg(math.acos(math.clamp(seg.Unit:Dot(nseg.Unit), -1, 1)))
+                                        end
+                                    end
                                     steer(root, wp.Position)
                                     task.wait()
                                 end
@@ -2048,6 +2105,7 @@ local Players = game:GetService("Players")
                         end
                         if alive() and not near() then
                             local untilT = os.clock() + 0.4
+                            walkState.bend = 0
                             while alive() and not near() and os.clock() < untilT do
                                 steer(root, target.Position)
                                 task.wait()
@@ -2097,7 +2155,8 @@ local Players = game:GetService("Players")
                     local chosen, object, nearest, chosenTried
                     for part, owner in pairs(targets) do
                         local prev = lastTry[owner]
-                        if part:IsDescendantOf(workspace) and owner:IsDescendantOf(workspace) and not blockedGlorp[owner]
+                        if part:IsDescendantOf(workspace) and owner:IsDescendantOf(workspace) and not blockedNpc[owner]
+                            and not (settings.collectMethod == "Pathfinding" and kinds[owner] == "NPC") -- NPCs: Teleport only
                             and now - (prev or -math.huge) >= CFG.RetryAfter then
                             local distance = (part.Position - root.Position).Magnitude
                             local tried = prev ~= nil
@@ -2123,13 +2182,13 @@ local Players = game:GetService("Players")
                     local noclip, solid = nil, {}
                     local ok, err = pcall(function()
                         setStatus("Collecting " .. object.Name)
-                        local offset = Vector3.new(0, -3, 0) -- below the item (may clip into the floor)
-                        if kind == "GlorpCat" then offset = glorpSide(chosen) * CFG.GlorpNudgeDistance + Vector3.new(0, 2, 0) end
+                        local offset = Vector3.new(0, -5, 0) -- below the item (may clip into the floor)
+                        if kind == "NPC" then offset = npcSide(chosen) * CFG.NpcNudgeDistance + Vector3.new(0, 2, 0) end
                         root.CFrame = CFrame.new(chosen.Position + offset)
                         root.AssemblyLinearVelocity = Vector3.new(0, -4, 0)
-                        if kind == "GlorpCat" then
+                        if kind == "NPC" then
                             local t0 = os.clock()
-                            motion = { root = root, target = chosen, side = glorpSide(chosen), started = t0, lastTeleport = t0,
+                            motion = { root = root, target = chosen, side = npcSide(chosen), started = t0, lastTeleport = t0,
                                 sampleTime = t0, samplePosition = chosen.Position, estimatedVelocity = Vector3.zero, teleports = 0 }
                         else
                             -- hold the body below the item; no collision so the floor cannot push it out
@@ -2158,7 +2217,7 @@ local Players = game:GetService("Players")
                             local own = G.itemPrompt[chosen]
                             if own and own.Parent and own.Enabled then pcall(fireproximityprompt, own) end
                         end
-                        local finishAt = os.clock() + (kind == "GlorpCat" and CFG.GlorpFollowSeconds or CFG.CollectTime)
+                        local finishAt = os.clock() + (kind == "NPC" and CFG.NpcFollowSeconds or CFG.CollectTime)
                         while os.clock() < finishAt do
                             if G.dead or not G.autoCollect or player.Character ~= char or humanoid.Health <= 0 then break end
                             if not chosen:IsDescendantOf(workspace) or not object:IsDescendantOf(workspace) then break end
@@ -2183,12 +2242,12 @@ local Players = game:GetService("Players")
                         end)
                     end
                     if not ok then G.lastErr = tostring(err) end
-                    if kind == "GlorpCat" then
+                    if kind == "NPC" then
                         if object:IsDescendantOf(workspace) then
-                            blockedGlorp[object] = true  
-                            setStatus("GlorpCat skipped", true)
+                            blockedNpc[object] = true  
+                            setStatus("Skipped " .. object.Name, true)
                         else
-                            setStatus("Collected GlorpCat")
+                            setStatus("Collected " .. object.Name)
                         end
                     else
                         local gone = not object:IsDescendantOf(workspace)
@@ -2234,6 +2293,7 @@ local Players = game:GetService("Players")
                         -- jump periodically while walking
                         startLoop("bhop", function() return G.autoCollect end, function()
                             if not next(walkKeys) or UI._rebinding -- only while walking (WASD held)
+                                or not walkState.aligned or walkState.bend > 20 -- only on a straight route, no strafing
                                 or UserInputService:GetFocusedTextBox() then return end
                             local source = sendKey(true, Enum.KeyCode.Space)
                             if source then
@@ -2267,15 +2327,15 @@ local Players = game:GetService("Players")
                 gbtn[1].MouseButton1Click:Connect(function()
                     task.spawn(function()
                         setStatus("Scanning…")
-                        glorpCache.t = -math.huge
+                        npcCache.t = -math.huge
                         itemCache.t = -math.huge
                         local targets, kinds = scanTargets()
-                        local counts = { Wisp = 0, GlorpCat = 0, Item = 0 }
+                        local counts = { Wisp = 0, NPC = 0, Item = 0 }
                         for _, owner in pairs(targets) do
                             local k = kinds[owner]
                             counts[k] += 1
                         end
-                        setStatus(("Found %d items, %d GlorpCat"):format(counts.Wisp + counts.Item, counts.GlorpCat))
+                        setStatus(("Found %d items, %d NPCs"):format(counts.Wisp + counts.Item, counts.NPC))
                     end)
                 end)
                 UX.grindStop = function()
